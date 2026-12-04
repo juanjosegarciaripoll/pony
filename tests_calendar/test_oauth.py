@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 from pony.calendar.oauth import (
     BearerTokenAuth,
+    InvalidGrantError,
     OAuthError,
     StoredTokens,
     build_authorization_url,
@@ -32,15 +33,56 @@ from pony.calendar.oauth import (
 class RefreshAccessTokenTest(unittest.TestCase):
     def test_returns_new_access_token_and_expiry(self) -> None:
         post = MagicMock(return_value={"access_token": "new-at", "expires_in": 3600})
-        token, expiry = refresh_access_token(
+        refreshed = refresh_access_token(
             client_id="c",
             client_secret="s",
             refresh_token="rt",
             http_post=post,
             now=lambda: 5000.0,
         )
-        self.assertEqual(token, "new-at")
-        self.assertEqual(expiry, 8600.0)
+        self.assertEqual(refreshed.access_token, "new-at")
+        self.assertEqual(refreshed.expiry_unix, 8600.0)
+        self.assertEqual(refreshed.refresh_token, "")
+
+    def test_a_replaced_refresh_token_is_reported(self) -> None:
+        """RFC 6749 s6 lets the endpoint send a new refresh token.
+
+        Where it does, the one sent with the request may stop working
+        immediately, so the caller has to hear about it.
+        """
+        post = MagicMock(
+            return_value={
+                "access_token": "new-at",
+                "expires_in": 3600,
+                "refresh_token": "rt-2",
+            }
+        )
+        refreshed = refresh_access_token(
+            client_id="c",
+            client_secret="s",
+            refresh_token="rt-1",
+            http_post=post,
+            now=lambda: 0.0,
+        )
+        self.assertEqual(refreshed.refresh_token, "rt-2")
+
+    def test_the_same_refresh_token_echoed_back_is_not_a_rotation(self) -> None:
+        """Google echoes it; there is nothing to write in that case."""
+        post = MagicMock(
+            return_value={
+                "access_token": "new-at",
+                "expires_in": 3600,
+                "refresh_token": "rt",
+            }
+        )
+        refreshed = refresh_access_token(
+            client_id="c",
+            client_secret="s",
+            refresh_token="rt",
+            http_post=post,
+            now=lambda: 0.0,
+        )
+        self.assertEqual(refreshed.refresh_token, "")
 
 
 class TokenStoreTest(unittest.TestCase):
@@ -179,7 +221,10 @@ class BearerTokenAuthTest(unittest.TestCase):
         auth = self._auth(post=post, now_val=2_000_000.0)
         header = auth.get_header()
         self.assertEqual(header, "Bearer at-refreshed")
-        self.assertTrue(auth.rotated)
+        # `rotated` means "differs from what is in the store", and the
+        # refresh wrote it there, so there is nothing left to write.
+        self.assertFalse(auth.rotated)
+        self.assertEqual(load_tokens(self.token_path).access_token, "at-refreshed")
 
     def test_persist_writes_rotated_tokens(self) -> None:
         post = MagicMock(
@@ -197,6 +242,79 @@ class BearerTokenAuthTest(unittest.TestCase):
         auth.get_header()
         auth.persist()
         self.assertFalse(self.token_path.exists())
+
+    def test_a_refresh_is_written_without_waiting_for_a_commit(self) -> None:
+        """The store holds the new token before anything else can fail.
+
+        `on_commit` runs only where a sync pass succeeded, so a token
+        refreshed for a run that then failed used to be thrown away --
+        and a *rotated* refresh token thrown away that way is an account
+        that cannot authenticate again at all.
+        """
+        post = MagicMock(
+            return_value={
+                "access_token": "at-refreshed",
+                "expires_in": 3600,
+                "refresh_token": "rt-2",
+            }
+        )
+        auth = self._auth(post=post, now_val=2_000_000.0)
+
+        auth.get_header()
+
+        reloaded = load_tokens(self.token_path)
+        self.assertEqual(reloaded.access_token, "at-refreshed")
+        self.assertEqual(reloaded.refresh_token, "rt-2")
+        # And the write is not repeated when the commit comes.
+        auth.persist()
+        self.assertFalse(auth.rotated)
+
+    def test_the_next_refresh_uses_the_token_the_provider_replaced_it_with(
+        self,
+    ) -> None:
+        """The defect this guards is invisible for exactly one hour.
+
+        Refreshing with a superseded token is rejected as
+        `invalid_grant`, which reads as "the token expired", an hour
+        after a session that worked.
+        """
+        posts = [
+            {"access_token": "at-2", "expires_in": 3600, "refresh_token": "rt-2"},
+            {"access_token": "at-3", "expires_in": 3600},
+        ]
+        post = MagicMock(side_effect=posts)
+        clock = [2_000_000.0]
+        auth = BearerTokenAuth(
+            stored=self.stored,
+            client_id="c",
+            client_secret="s",
+            scope="calendar",
+            token_path=self.token_path,
+            http_post=post,
+            now=lambda: clock[0],
+        )
+
+        auth.get_header()
+        clock[0] += 7200  # the new access token has run out too
+        auth.get_header()
+
+        self.assertEqual(post.call_args_list[1].args[1]["refresh_token"], "rt-2")
+
+    def test_a_rejected_refresh_token_is_logged_where_it_can_be_found(self) -> None:
+        """Nothing in the log said this had happened, so nobody could tell
+        a weekly provider expiry from an hourly bug of our own."""
+        post = MagicMock(side_effect=InvalidGrantError("revoked"))
+        auth = self._auth(post=post, now_val=2_000_000.0)
+
+        with (
+            self.assertLogs("pony.calendar.oauth", level="WARNING") as captured,
+            self.assertRaises(InvalidGrantError),
+        ):
+            auth.get_header()
+
+        self.assertTrue(
+            any("invalid_grant" in line for line in captured.output), captured.output
+        )
 
 
 class BuildBearerAuthTest(unittest.TestCase):

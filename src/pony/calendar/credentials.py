@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -25,6 +26,8 @@ from pony.calendar.oauth import (
 )
 from pony.calendar.paths import CalendarPaths
 from pony.shell import CommandSecretError, secret_from_command
+
+_log = logging.getLogger(__name__)
 
 # Returns fresh tokens for an account by running the OAuth loopback
 # flow. Raises `OAuthError` if it can't (e.g. no browser available, or
@@ -144,7 +147,16 @@ def _build_oauth_authorization(
         )
 
     def _reauthorize() -> None:
-        """Re-run the OAuth flow after a revoked refresh token."""
+        """Re-run the OAuth flow after a revoked refresh token.
+
+        Logged, because how often this happens is the whole diagnosis
+        when someone asks why their tokens keep expiring: weekly points
+        at the provider (a Google project left in *Testing* hands out
+        refresh tokens good for seven days), hourly at this code.
+        """
+        _log.warning(
+            "%s: re-running the OAuth flow after a rejected refresh token", account_name
+        )
         if interactive_authorizer is None:
             raise InvalidGrantError(
                 f"{account_name}: refresh token has been revoked — "

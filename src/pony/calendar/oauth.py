@@ -18,6 +18,12 @@ Pieces:
 - **Bearer auth** (`BearerTokenAuth`) — checks the expiry and invokes
   the refresh grant (RFC 6749 §6) against `_TOKEN_URL` when needed.
   Call `get_header()` to get the current ``Authorization`` header value.
+  A refresh writes the token store straight away, and keeps a refresh
+  token the provider replaced: RFC 6749 §6 lets the token endpoint
+  return a new refresh token with the access token, and the old one may
+  stop working the moment it does. Dropping it looks exactly like an
+  expiry an hour later -- the access token runs out, and the refresh
+  that should renew it is rejected as `invalid_grant`.
 
 Implementation note: we deliberately do not depend on `google-auth`
 or `niquests`/`requests`; all HTTP is done via `urllib.request`.
@@ -29,6 +35,7 @@ import base64
 import hashlib
 import http.server
 import json
+import logging
 import os
 import secrets
 import socket
@@ -46,6 +53,8 @@ from typing import Any, Literal, cast
 
 from pony.atomic import write_atomically
 from pony.shell import split_command
+
+_log = logging.getLogger(__name__)
 
 _AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -462,6 +471,21 @@ def load_tokens(path: Path) -> StoredTokens:
 _EXPIRY_SKEW_SECONDS = 60
 
 
+@dataclass(frozen=True, kw_only=True)
+class RefreshedAccess:
+    """What the refresh grant returned.
+
+    *refresh_token* is empty unless the provider sent a new one, which
+    RFC 6749 §6 permits it to do; where it does, the one that was sent
+    with the request may stop working at once, so the new one has to
+    replace it in the store.
+    """
+
+    access_token: str
+    expiry_unix: float
+    refresh_token: str = ""
+
+
 def refresh_access_token(
     *,
     client_id: str,
@@ -469,11 +493,8 @@ def refresh_access_token(
     refresh_token: str,
     http_post: Callable[[str, dict[str, str], float], dict[str, object]] | None = None,
     now: Callable[[], float] | None = None,
-) -> tuple[str, float]:
-    """Exchange a refresh token for a new access token.
-
-    Returns `(access_token, expiry_unix)`.
-    """
+) -> RefreshedAccess:
+    """Exchange a refresh token for a new access token."""
     post = http_post or _default_http_post
     clock = now or time.time
     data: dict[str, str] = {
@@ -487,7 +508,12 @@ def refresh_access_token(
         raise OAuthError(f"token refresh returned non-object JSON: {payload!r}")
     access_token = _require_str(payload, "access_token")
     expires_in = _optional_int(payload, "expires_in", default=3600)
-    return access_token, clock() + expires_in
+    rotated = _optional_str(payload, "refresh_token", default="")
+    return RefreshedAccess(
+        access_token=access_token,
+        expiry_unix=clock() + expires_in,
+        refresh_token="" if rotated == refresh_token else rotated,
+    )
 
 
 class BearerTokenAuth:
@@ -522,24 +548,57 @@ class BearerTokenAuth:
         self._http_post = http_post
         self._now = now or time.time
         self._initial_token = stored.access_token
+        self._initial_refresh_token = stored.refresh_token
 
     def get_header(self) -> str:
         """Return 'Bearer <token>', refreshing if expired."""
         if self._now() >= self._expiry_unix - _EXPIRY_SKEW_SECONDS:
-            new_token, new_expiry = refresh_access_token(
-                client_id=self._client_id,
-                client_secret=self._client_secret,
-                refresh_token=self._refresh_token,
-                http_post=self._http_post,
-                now=self._now,
+            try:
+                refreshed = refresh_access_token(
+                    client_id=self._client_id,
+                    client_secret=self._client_secret,
+                    refresh_token=self._refresh_token,
+                    http_post=self._http_post,
+                    now=self._now,
+                )
+            except InvalidGrantError:
+                # The one failure a reader has to be able to find
+                # afterwards: it is indistinguishable, from the outside,
+                # from "the token expired an hour after I used it".
+                _log.warning(
+                    "%s: the provider rejected the refresh token "
+                    "(invalid_grant) — re-authorization is needed",
+                    self._token_path.name,
+                )
+                raise
+            self._token = refreshed.access_token
+            self._expiry_unix = refreshed.expiry_unix
+            if refreshed.refresh_token:
+                # Kept, or the next refresh is the one that fails.
+                _log.info(
+                    "%s: the provider rotated the refresh token", self._token_path.name
+                )
+                self._refresh_token = refreshed.refresh_token
+            _log.info(
+                "%s: access token refreshed, valid for %.0f min",
+                self._token_path.name,
+                (refreshed.expiry_unix - self._now()) / 60,
             )
-            self._token = new_token
-            self._expiry_unix = new_expiry
+            # Written now rather than at the end of the run: a token
+            # good for an hour is worth keeping even if what came next
+            # failed, and a rotated refresh token must not be lost at
+            # all.  `on_commit` still calls this, which is a no-op once
+            # nothing has changed since.
+            self.persist()
         return f"Bearer {self._token}"
 
     @property
     def rotated(self) -> bool:
-        return self._token != self._initial_token
+        """Whether either token differs from what was last written."""
+        return (
+            self._token != self._initial_token
+            or self._refresh_token != self._initial_refresh_token
+        )
 
     def persist(self) -> None:
         if not self.rotated:
@@ -554,6 +613,7 @@ class BearerTokenAuth:
             ),
         )
         self._initial_token = self._token
+        self._initial_refresh_token = self._refresh_token
 
 
 def build_bearer_auth(
@@ -701,6 +761,7 @@ __all__ = [
     "BearerTokenAuth",
     "InvalidGrantError",
     "OAuthError",
+    "RefreshedAccess",
     "StoredTokens",
     "build_authorization_url",
     "build_bearer_auth",

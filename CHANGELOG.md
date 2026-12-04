@@ -118,6 +118,19 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
   arrived — a sender who wrapped a table or a poem on purpose said so by
   staying silent.
 
+- **A refresh token the provider replaces is kept.** RFC 6749 §6 lets a
+  token endpoint return a new refresh token alongside the access token,
+  and where it does the old one may stop working at once. Pony read only
+  the access token out of that response, so the next refresh — an hour
+  later, after a session that worked — was rejected as `invalid_grant`
+  and the account had to be authorized again by hand. A refreshed token
+  is also written to the store immediately rather than at the end of a
+  successful sync pass, so a run that fails afterwards no longer throws
+  it away. Refreshes, rejections and re-authorizations are logged, which
+  is what separates a provider-side expiry from anything of ours: see
+  the note under *Google, and anything else that wants OAuth* in the
+  calendar guide.
+
 - **++shift+w++ reads a message from its HTML part.** Some senders leave
   nothing in `text/plain`: a stub telling you to use an HTML-capable
   reader, a tracking line, a *view this in your browser* link — with the

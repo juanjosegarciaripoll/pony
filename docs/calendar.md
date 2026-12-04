@@ -85,6 +85,26 @@ Inside the TUI this runs as a dialog on top of whatever you were doing.
 From the command line, run `pony calendar sync` in a terminal and follow
 the same flow.
 
+!!! warning "Asked to authorize again every few days?"
+    That is the Google project, not the token handling. A Cloud project
+    whose OAuth consent screen has user type **External** and publishing
+    status **Testing** is issued refresh tokens that expire after seven
+    days, so the next sync after that finds the refresh rejected and
+    runs the consent flow again. Set the publishing status to **In
+    production** on the OAuth consent screen and re-authorize once; a
+    project of your own used by its owner keeps working, with an
+    *unverified app* notice on the consent page. Testing status also
+    caps how many refresh tokens an account may hold, invalidating the
+    oldest without warning.
+
+    What Pony does is in the log, under `pony.calendar.oauth` and
+    `pony.calendar.credentials`: one line per refresh with how long the
+    new access token is good for, one warning where the provider
+    rejected the refresh token, and one where the consent flow is
+    re-run. An access token lasts an hour, so a refresh roughly hourly
+    is normal and is not what you are looking for; it is the rejection
+    and its spacing that says whose problem it is.
+
 !!! tip "No browser on this machine"
     Over SSH, or on a host with no graphical browser, the flow switches
     to printing the URL and asking you to paste back the address you were
