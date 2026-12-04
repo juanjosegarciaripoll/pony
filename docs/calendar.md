@@ -86,24 +86,32 @@ From the command line, run `pony calendar sync` in a terminal and follow
 the same flow.
 
 !!! warning "Asked to authorize again every few days?"
-    That is the Google project, not the token handling. A Cloud project
-    whose OAuth consent screen has user type **External** and publishing
-    status **Testing** is issued refresh tokens that expire after seven
-    days, so the next sync after that finds the refresh rejected and
-    runs the consent flow again. Set the publishing status to **In
-    production** on the OAuth consent screen and re-authorize once; a
-    project of your own used by its owner keeps working, with an
-    *unverified app* notice on the consent page. Testing status also
-    caps how many refresh tokens an account may hold, invalidating the
-    oldest without warning.
+    An access token lasts an hour and Pony renews it from the refresh
+    token, so being sent back to the consent screen means the *refresh*
+    token was rejected, not that the hour ran out. Google documents
+    several reasons one stops working, and the first is the usual
+    answer: a Cloud project whose OAuth consent screen has user type
+    **External** and publishing status **Testing** is issued refresh
+    tokens that expire after seven days. Set the publishing status to
+    **In production** and authorize once more; a project of your own,
+    used by its owner, keeps working from then on, with an *unverified
+    app* notice on the consent page.
 
-    What Pony does is in the log, under `pony.calendar.oauth` and
-    `pony.calendar.credentials`: one line per refresh with how long the
-    new access token is good for, one warning where the provider
-    rejected the refresh token, and one where the consent flow is
-    re-run. An access token lasts an hour, so a refresh roughly hourly
-    is normal and is not what you are looking for; it is the rejection
-    and its spacing that says whose problem it is.
+    The others, when that is not it: the account has gone over its
+    hundred live refresh tokens for one client ID, and the oldest was
+    invalidated without warning; access was revoked from the Google
+    account's security settings; the password changed while the grant
+    held Gmail scopes; the refresh token went six months unused.
+
+    Which it is shows in the log. Under `pony.calendar.oauth` there is a
+    line per refresh saying how long the new access token is good for,
+    and a warning where the provider rejected the refresh token;
+    `pony.calendar.credentials` logs the consent flow being re-run, and
+    `pony.calendar.services` logs an account whose sync failed, with the
+    reason. A refresh about once an hour is normal and not what you are
+    looking for — it is the rejections and their spacing that say
+    whose problem it is. Seven days apart is the publishing status;
+    irregular, or far more often, is worth reporting.
 
 !!! tip "No browser on this machine"
     Over SSH, or on a host with no graphical browser, the flow switches

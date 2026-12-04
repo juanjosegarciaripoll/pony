@@ -153,6 +153,15 @@ def _build_oauth_authorization(
         when someone asks why their tokens keep expiring: weekly points
         at the provider (a Google project left in *Testing* hands out
         refresh tokens good for seven days), hourly at this code.
+
+        The stored tokens stay where they are until new ones arrive.
+        They used to be deleted before the browser was even opened, so
+        a flow the user did not finish -- a five-minute loopback
+        timeout, a closed tab -- left the account with no tokens at all
+        and the next run demanding another login, whether or not the
+        refresh token it threw away was the thing at fault. Neither
+        authorizer reads the file, so there was nothing to clear it
+        for; `save_tokens` replaces it atomically.
         """
         _log.warning(
             "%s: re-running the OAuth flow after a rejected refresh token", account_name
@@ -162,7 +171,6 @@ def _build_oauth_authorization(
                 f"{account_name}: refresh token has been revoked — "
                 "run `pony calendar sync` from an interactive terminal to re-authorize"
             )
-        token_path.unlink(missing_ok=True)
         try:
             tokens = interactive_authorizer(account_name, spec, token_path)
         except OAuthError as exc:

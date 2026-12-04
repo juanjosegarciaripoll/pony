@@ -131,6 +131,21 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
   the note under *Google, and anything else that wants OAuth* in the
   calendar guide.
 
+- **An OAuth login nobody finished no longer costs the stored tokens.**
+  Re-running the consent flow after a rejected refresh token deleted the
+  token file before opening the browser, so a loopback flow that timed
+  out — five minutes, or a tab closed — left the account with no tokens
+  at all and the next run demanding another login. Neither authorizer
+  reads that file, so there was nothing to clear it for; the new tokens
+  now replace the old ones only once they arrive.
+
+- **An account whose sync failed says so in the log.** The reason was
+  recorded in the result and shown as a notice, which lives as long as
+  the screen it is drawn on. A run where one account failed while nobody
+  was watching left a log that stopped dead after `sync account <name>`
+  and gave no reason at all — the only evidence there is, hours later,
+  for why one account quietly stopped syncing.
+
 - **++shift+w++ reads a message from its HTML part.** Some senders leave
   nothing in `text/plain`: a stub telling you to use an HTML-capable
   reader, a tracking line, a *view this in your browser* link — with the

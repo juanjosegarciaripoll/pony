@@ -219,6 +219,35 @@ class SyncRunnerTest(ServicesTestCase):
         self.assertIn("re-authorization failed", results[0].errors[0])
         self.assertIn("OAuth error", results[0].errors[0])
 
+    def test_an_account_that_failed_says_so_in_the_log(self) -> None:
+        """The notice goes to a screen; the reason has to go on record.
+
+        A per-account failure used to be recorded in the `SyncResult`
+        and nowhere else, so the log of a run where one account failed
+        stopped dead after `sync account <name>` and gave no reason at
+        all.  That is the whole evidence a reader has when they come
+        back hours later asking why one account stopped syncing.
+        """
+        from unittest.mock import patch
+
+        from pony.calendar.oauth import OAuthError
+
+        services = self._services()
+        with (
+            patch.object(
+                services.creds,
+                "build_auth",
+                side_effect=OAuthError("refresh token has been revoked"),
+            ),
+            self.assertLogs("pony.calendar.services", level="WARNING") as logs,
+        ):
+            build_sync_runner(services)()
+
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertIn("personal", message)
+        self.assertIn("refresh token has been revoked", message)
+
     def test_oauth_on_commit_called_on_success(self) -> None:
         self._seed_server()
 

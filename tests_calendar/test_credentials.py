@@ -17,6 +17,7 @@ from pony.calendar.domain import (
     EnvCredential,
     PlaintextCredential,
 )
+from pony.calendar.oauth import load_tokens, save_tokens
 from pony.calendar.paths import CalendarPaths
 from pony.scope import SyncScope
 
@@ -347,6 +348,58 @@ class InvalidGrantReauthTest(unittest.TestCase):
         self.assertEqual(reauth_called, ["acct"])
         # token file was replaced with fresh tokens
         self.assertTrue(token_path.exists())
+
+    def test_a_flow_the_user_did_not_finish_keeps_the_stored_tokens(self) -> None:
+        """A login nobody completed must not cost the stored tokens.
+
+        The token file used to be deleted before the browser was even
+        opened, so a loopback flow that timed out after five minutes --
+        or a tab the user closed -- left the account with nothing, and
+        the next run demanded another login whether or not the refresh
+        token it threw away deserved it.
+        """
+        from unittest.mock import MagicMock, patch
+
+        from pony.calendar.domain import OAuthCredential
+        from pony.calendar.oauth import InvalidGrantError, OAuthError, StoredTokens
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token_path = tmp / "tok.json"
+        save_tokens(
+            token_path,
+            StoredTokens(
+                access_token="stale_at",
+                refresh_token="stored_rt",
+                expiry_unix=0.0,
+                scope="s",
+            ),
+        )
+
+        def abandoned_authorizer(
+            _account_name: str, _spec: OAuthCredential, _path: Path
+        ) -> StoredTokens:
+            raise OAuthError("loopback flow timed out after 300s")
+
+        provider = DefaultCredentialsProvider(
+            env={}, interactive_authorizer=abandoned_authorizer
+        )
+        account = _account(
+            OAuthCredential(
+                client_id="cid", client_secret="cs", scope="s", token_path=token_path
+            )
+        )
+
+        bearer = MagicMock()
+        bearer.get_header.side_effect = InvalidGrantError("revoked")
+
+        with patch("pony.calendar.credentials.build_bearer_auth", return_value=bearer):
+            auth = provider.build_auth(account)
+
+        assert auth.bearer_token_fn is not None
+        with self.assertRaises(OAuthError):
+            auth.bearer_token_fn()
+
+        self.assertEqual(load_tokens(token_path).refresh_token, "stored_rt")
 
     def test_invalid_grant_without_authorizer_propagates_error(self) -> None:
         from unittest.mock import MagicMock, patch

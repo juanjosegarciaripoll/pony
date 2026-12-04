@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import threading
 from collections.abc import Callable, Sequence
@@ -32,6 +33,8 @@ from pony.calendar.protocols import (
     MirrorRepository,
 )
 from pony.calendar.sync import SyncCancelled, sync_account
+
+_log = logging.getLogger(__name__)
 
 SessionFactory = Callable[[AccountConfig, Authorization], CalDAVSession]
 
@@ -132,10 +135,15 @@ def sync_accounts(
             record(_failure_result(account.name, "sync cancelled"), failed=True)
             continue
         except ACCOUNT_SYNC_ERRORS as exc:
-            record(
-                _failure_result(account.name, describe_account_failure(exc)),
-                failed=True,
-            )
+            reason = describe_account_failure(exc)
+            # Written down, not only shown: the notice this returns
+            # lives as long as the screen it is drawn on, so an account
+            # that failed while nobody was watching left no trace at
+            # all.  A reader asking why one account stopped syncing had
+            # a log that went quiet after "sync account <name>" and
+            # said nothing about why.
+            _log.warning("sync account %s failed: %s", account.name, reason)
+            record(_failure_result(account.name, reason), failed=True)
             continue
         if auth.on_commit is not None:
             auth.on_commit()
