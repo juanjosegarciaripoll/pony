@@ -113,6 +113,14 @@ class MessageViewPanel(VerticalScroll):
     # below answers before the first one is loaded.
     _invitation: Invitation | None = None
 
+    # Whether the open message is being read from its `text/html` part
+    # (`W`).  Per message, cleared by every load: a plain part that is
+    # not worth reading is a property of the sender who wrote it, not a
+    # standing preference of the reader -- and for ordinary mail the
+    # plain part is the better body, because the stripper cannot keep
+    # the line structure or the quote markers that are already in it.
+    _prefer_html: bool = False
+
     # The pane's own keys come from `pony.mail.keymap`'s MESSAGE surface, so
     # they reach the footer, both help screens and `/keymap.json`
     # instead of existing in this file alone.  The part accelerators
@@ -193,6 +201,7 @@ class MessageViewPanel(VerticalScroll):
     ) -> None:
         """Fetch raw bytes from the mirror and render the message."""
         self._rendered: RenderedMessage | None = None
+        self._prefer_html = False
         try:
             raw = mirror.get_message_bytes(
                 folder=FolderRef(
@@ -226,19 +235,42 @@ class MessageViewPanel(VerticalScroll):
             msg = f"(could not load message: {type(exc).__name__}: {exc})"
             self._set_content(_escape(msg))
             return
-        self._rendered = render_message(raw)
-        self._set_content(self._build_markup(self._rendered))
-        self.scroll_home(animate=False)
+        self._show(render_message(raw))
 
     def load_bytes(self, raw: bytes) -> None:
         """Render a message from raw RFC 5322 bytes (no mirror lookup needed)."""
-        self._rendered = render_message(raw)
-        self._set_content(self._build_markup(self._rendered))
+        self._prefer_html = False
+        self._show(render_message(raw))
+
+    def _show(self, rendered: RenderedMessage) -> None:
+        """Draw *rendered*, from the top, and label which part it came from."""
+        self._rendered = rendered
+        self._set_content(self._build_markup(rendered))
+        self.border_subtitle = "HTML part" if self._prefer_html else ""
         self.scroll_home(animate=False)
+
+    def show_html_part(self) -> bool | None:
+        """Read the open message from its ``text/html`` part, or back again.
+
+        Returns whether the HTML part is now what is shown, or ``None``
+        when there is nothing to show from it: no message open, or a
+        message with no such part.  A reader pressing the key on a
+        message that has only plain text has to be told so -- otherwise
+        the key looks broken on exactly the messages it cannot help.
+        """
+        if self._rendered is None or not self._rendered.has_html:
+            return None
+        self._prefer_html = not self._prefer_html
+        self._show(
+            render_message(self._rendered.raw_bytes, prefer_html=self._prefer_html)
+        )
+        return self._prefer_html
 
     def clear(self) -> None:
         self._rendered = None
         self._invitation = None
+        self._prefer_html = False
+        self.border_subtitle = ""
         self._set_content("")
 
     @property

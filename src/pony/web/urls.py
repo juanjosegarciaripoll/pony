@@ -84,8 +84,17 @@ def mail_url(
     )
 
 
-def message_url(ref: MessageRef, *, q: str = "") -> str:
-    return MESSAGE + _message_query(ref, q=q)
+def message_url(ref: MessageRef, *, q: str = "", body: str = "") -> str:
+    """The message's own page.
+
+    *body* names which part to read it from: empty for the message as
+    Pony renders it, ``"html"`` for the ``text/html`` part, which is
+    what the reader's ``W`` asks for when a sender's plain part is a
+    stub.  It travels in the URL because that is the page's state --
+    a link, a reload and the back button all have to land on the
+    version the reader was looking at.
+    """
+    return MESSAGE + _message_query(ref, q=q, body=body)
 
 
 def body_url(ref: MessageRef) -> str:
@@ -155,12 +164,13 @@ def event_form_url(
     )
 
 
-def _message_query(ref: MessageRef, *, q: str = "") -> str:
+def _message_query(ref: MessageRef, *, q: str = "", body: str = "") -> str:
     return query(
         account=ref.account_name,
         folder=ref.folder_name,
         id=ref.id,
         q=q or None,
+        body=body or None,
     )
 
 

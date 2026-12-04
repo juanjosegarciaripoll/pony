@@ -93,10 +93,11 @@ execute.
 | Button | Key | What it does |
 |---|---|---|
 | **Archive** | ++shift+a++ | Move to the account's `archive_folder` |
-| **Trash** | ++shift+d++ | Mark for deletion; the next sync expunges it |
+| **Trash** | ++shift+d++ | Move into the account's `trash_folder`; pressed inside that folder it deletes permanently, and asks first |
 | **Flag** | ++exclam++ | Toggle the starred flag |
 | **Unread** | ++u++ | Mark unread again |
 | **HTML version** | ++w++ | Open the message's own HTML in a tab of its own |
+| **HTML body** | ++shift+w++ | Read the body from the `text/html` part instead, here on the page |
 | **Download** | ++s++ | Save the message as it arrived, as an `.eml` |
 | **Reply** | ++r++ | Open the composer, quoting and threading |
 | **Write** | ++c++ | A new message from this folder's account |
@@ -108,6 +109,17 @@ post a form and no way to re-base a relative URL. Inline images are
 already embedded, so there is nothing left for such a page to fetch.
 Attachments download with `nosniff`, which is what keeps a hostile byte
 string from being interpreted as something executable.
+
+**HTML body** is for a sender whose `text/plain` part is not the message
+— a stub line, a tracking footer, a *view in your browser* link — with
+the message itself in `text/html`. It reads that part as text, on this
+page, and the link becomes **Text body** to go back; ++shift+w++ does
+the same from the keyboard. Which version you are reading is in the
+address (`&body=html`), so a reload, a shared link and the back button
+all land where you were. The link appears only on a message that has
+such a part. See [the terminal's note on the same
+key](tui.md#reading-attachments) for why nothing decides this
+automatically.
 
 !!! tip "Printing"
     There is no PDF export here, and none is needed: ++ctrl+p++ opens

@@ -12,6 +12,9 @@ multipart_mixed_attachment  text/plain body + one named file attachment.
 multipart_mixed_multi       text/plain body + two named file attachments.
 calendar_invite             text/plain body + an unnamed text/calendar part.
 html_only                   No text/plain part; only text/html.
+stub_plain_alternative      text/plain that is not the message -- a line
+                            telling the reader to use an HTML client -- beside
+                            the text/html part that is.
 inline_image                multipart/related with an inline CID image — the
                             inline part must NOT be counted as an attachment.
 nested_forward              Forwarded message containing its own attachments.
@@ -268,6 +271,32 @@ def html_only() -> bytes:
     msg["Subject"] = "HTML-only newsletter"
     msg["Date"] = DATE
     msg["Message-ID"] = "<html-fixture@example.com>"
+    msg.attach(MIMEText(HTML_BODY, "html", "utf-8"))
+    return msg.as_bytes()
+
+
+def stub_plain_alternative() -> bytes:
+    """A plain part that is not the message, beside the HTML part that is.
+
+    The shape behind the reader's ``W``: the sender's generator wrote a
+    one-line stub into ``text/plain`` and the message itself into
+    ``text/html``.  Nothing is malformed, so no heuristic can tell this
+    from a short plain message -- only the reader can say that what is
+    on the screen is not worth reading.
+    """
+    msg = MIMEMultipart("alternative")
+    msg["From"] = FROM_ADDR
+    msg["To"] = TO_ADDR
+    msg["Subject"] = "DQI Election"
+    msg["Date"] = DATE
+    msg["Message-ID"] = "<stub-plain-fixture@example.com>"
+    msg.attach(
+        MIMEText(
+            "This email requires an HTML-capable mail reader.\n",
+            "plain",
+            "utf-8",
+        )
+    )
     msg.attach(MIMEText(HTML_BODY, "html", "utf-8"))
     return msg.as_bytes()
 

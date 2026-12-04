@@ -40,6 +40,7 @@ class EmlViewerScreen(Screen[None]):
     # runs the App first -- which is how "Close [Q]" came to quit Pony.
     BINDINGS = [
         Binding("w", "open_browser", "Browser"),
+        Binding("W", "view_html", "HTML body"),
         Binding("ctrl+p", "print_pdf", "Print PDF"),
     ]
 
@@ -127,6 +128,19 @@ class EmlViewerScreen(Screen[None]):
 
     def action_open_browser(self) -> None:
         self.query_one(MessageViewPanel).open_in_browser()
+
+    def action_view_html(self) -> None:
+        """Read this message from its HTML part, or back again.
+
+        An attached or saved message arrives with whatever its sender
+        wrote, stub plain part and all, so the viewer needs the same
+        escape the reader has.
+        """
+        if self.query_one(MessageViewPanel).show_html_part() is None:
+            self.notify(
+                "This message has no HTML part — what you see is all it sent.",
+                severity="warning",
+            )
 
     def action_print_pdf(self) -> None:
         """Render this message to a PDF in a folder the user picks."""

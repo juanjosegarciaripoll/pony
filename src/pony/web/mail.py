@@ -78,6 +78,7 @@ def mail_page(
     notices: Sequence[Notice] = (),
     offset: int = 0,
     selected: int | None = None,
+    prefer_html: bool = False,
 ) -> str:
     """The reader: folders beside the list, with a message open or not.
 
@@ -85,6 +86,10 @@ def mail_page(
     what a link back to a list carries so that it comes back where the
     reader left it rather than at the top of the folder.  An open
     message is its own answer to the same question.
+
+    *prefer_html* reads the open message from its ``text/html`` part,
+    which is what ``W`` and the "HTML body" link ask for; see
+    :func:`pony.mail.message_renderer.render_message`.
     """
     title = (
         folder.folder_name if message is None else (message.subject or "(no subject)")
@@ -100,7 +105,9 @@ def mail_page(
         ),
     ]
     if message is not None:
-        right.append(reader_pane(services, message))
+        right.append(
+            reader_pane(services, message, query=query, prefer_html=prefer_html)
+        )
     return page(
         title=f"{title} — Pony Express",
         surface=PageSurface.READER,
@@ -120,6 +127,10 @@ def mail_page(
             "folder": folder.folder_name,
             "query": query,
             "message": "" if message is None else str(message.message_ref.id),
+            # Which part the open message is being read from, so the
+            # script can turn the key into the other one without
+            # parsing the address bar.
+            "body": "html" if prefer_html else "",
         },
         notices=notices,
         folders=folder_options(services),
@@ -570,7 +581,13 @@ def _row(
 # ----------------------------------------------------------------------
 
 
-def reader_pane(services: WebServices, message: IndexedMessage) -> Raw:
+def reader_pane(
+    services: WebServices,
+    message: IndexedMessage,
+    *,
+    query: str = "",
+    prefer_html: bool = False,
+) -> Raw:
     """Headers, the invitation if there is one, the text, the attachments."""
     ref = message.message_ref
     raw = raw_bytes(services, message)
@@ -584,7 +601,7 @@ def reader_pane(services: WebServices, message: IndexedMessage) -> Raw:
                 class_="empty",
             ),
         )
-    rendered = render_message(raw)
+    rendered = render_message(raw, prefer_html=prefer_html)
     invitation = _invitation_of(raw)
     return pane(
         name="reader",
@@ -605,6 +622,24 @@ def reader_pane(services: WebServices, message: IndexedMessage) -> Raw:
                     class_="action",
                     id="html-version",
                 ),
+                # The same part read here as text, for a sender whose
+                # plain part is a stub.  A link and not a button: it is
+                # which version of this page one is looking at, so it
+                # works with the script switched off and survives a
+                # reload, and `W` goes to the same place.
+                element(
+                    "a",
+                    "Text body" if prefer_html else "HTML body",
+                    href=urls.message_url(
+                        ref,
+                        q=query,
+                        body="" if prefer_html else "html",
+                    ),
+                    class_="action",
+                    id="html-body",
+                )
+                if rendered.has_html
+                else None,
                 element(
                     "a",
                     "Download",

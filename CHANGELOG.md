@@ -118,6 +118,23 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
   arrived — a sender who wrapped a table or a poem on purpose said so by
   staying silent.
 
+- **++shift+w++ reads a message from its HTML part.** Some senders leave
+  nothing in `text/plain`: a stub telling you to use an HTML-capable
+  reader, a tracking line, a *view this in your browser* link — with the
+  message itself in `text/html`. Nothing about such a part is malformed,
+  so no rule can separate it from a short message, and guessing would
+  cost the common case its line breaks and quote markers, which the HTML
+  stripper cannot keep. So it is a key: ++shift+w++ reads the same body
+  from the HTML part, as text, in the pane you are already in, and
+  again comes back. The pane labels itself *HTML part* while it does,
+  and the choice is per message — the next one opens with its own best
+  body. Beside ++w++, which hands that same part to a browser. The
+  viewer for a saved or attached `.eml` has the key too, and the browser
+  front end has both the key and an **HTML body** link beside **HTML
+  version**, with the state in the address so a reload or the back
+  button lands where you were. Markup *pasted into* an otherwise plain
+  message still needs no key: it is read where it stands.
+
 - **++shift+end++ and ++shift+home++ mark a run of messages.** ++m++ and
   ++shift+down++ mark one row per press, which is a long way through a
   folder; these mark every row from the cursor to the end of the list, or

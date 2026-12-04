@@ -24,6 +24,7 @@ from corpus import (
     html_only,
     multipart_mixed_attachment,
     plain_text,
+    stub_plain_alternative,
 )
 from starlette.testclient import TestClient
 from tui_helpers import (
@@ -214,6 +215,49 @@ def test_opening_a_message_marks_it_read_and_shows_the_text() -> None:
     assert 'target="_blank"' in body
     (summary,) = index.list_folder_message_summaries(folder=INBOX)
     assert MessageFlag.SEEN in summary.local_flags
+
+
+def test_the_body_can_be_read_from_the_html_part_instead() -> None:
+    """``?body=html``, which both ``W`` and the pane's own link ask for.
+
+    The state is in the URL and not in the session, so a reload, a link
+    and the back button all land on the version that was being read.
+    """
+    services, index = _services("web-html-body", seed=(stub_plain_alternative(),))
+    message_id = _only_message(index)
+
+    with _client(services) as client:
+        plain = client.get(_message(message_id)).text
+        asked = client.get(_message(message_id, body="html")).text
+
+    assert "requires an HTML-capable mail reader" in plain
+    assert "Tuesday's meeting" in asked
+    assert "requires an HTML-capable mail reader" not in asked
+    # And the way back is on the page, for a reader with no keyboard.
+    # (The footer carries the key's own description, so the link is
+    # identified by its id and its label, not by the words alone.)
+    assert 'id="html-body"' in plain
+    assert ">HTML body</a>" in plain
+    assert ">Text body</a>" in asked
+
+
+def test_a_message_with_no_html_part_is_not_offered_the_link() -> None:
+    """The link is an offer, so it appears only where there is one.
+
+    A plain-text message answered it with the body it was already
+    showing, which reads as a broken link rather than as an absent
+    part.
+    """
+    services, index = _services("web-html-body-absent")
+    message_id = _only_message(index)
+
+    with _client(services) as client:
+        body = client.get(_message(message_id)).text
+
+    assert 'id="html-body"' not in body
+    # The markup itself is still one link away: there is none to show,
+    # which is a different statement from this one.
+    assert "/message/body?" in body.replace("&amp;", "&")
 
 
 def test_nothing_but_a_reader_marks_a_message_read() -> None:

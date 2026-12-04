@@ -132,6 +132,12 @@ READER_KEYS: tuple[KeyBinding, ...] = (
     KeyBinding("R", "compose_reply_all", "Reply all", Surface.READER),
     KeyBinding("f", "compose_forward", "Forward", Surface.READER),
     KeyBinding("w", "open_browser", "Web view", Surface.READER),
+    # The same part, read two ways: `w` hands the message's HTML to a
+    # browser, `W` reads it here, as text, in place of the plain part
+    # the sender left unusable.  Beside its lower-case twin because the
+    # two answer the same complaint, and a reader who knows one will
+    # look next to it for the other.
+    KeyBinding("W", "view_html", "HTML body", Surface.READER),
     # Off the footer: the padlock beside `From` is the affordance, and
     # this is the same thing for a reader who does not use a mouse.
     KeyBinding("L", "show_sender_check", "Sender check", Surface.READER, show=False),

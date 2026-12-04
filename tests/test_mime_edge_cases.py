@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
+from email.mime.message import MIMEMessage
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 
 import corpus
 
@@ -331,3 +334,102 @@ class PlainTextThatIsReallyHtmlTests(unittest.TestCase):
         self.assertNotIn("<div>", rendered.body)
         self.assertIn("one", rendered.body)
         self.assertIn("two", rendered.body)
+
+
+class ReadingTheHtmlPartOnPurposeTests(unittest.TestCase):
+    """``prefer_html``: the reader asking for the other part by name.
+
+    The mirror image of the class above.  There, a plain part *is* the
+    message and happens to be labelled wrongly, which is decided by
+    looking at it.  Here the plain part is a real plain part and is
+    simply not the message -- a stub line, a tracking footer, a "view
+    this in your browser" -- and nothing in it says so.  No heuristic
+    can separate that from a short message, so the reader does, with
+    ``W``; see ``corpus.stub_plain_alternative``.
+    """
+
+    def test_the_stub_is_what_an_ordinary_render_shows(self) -> None:
+        """Deliberately: the default must not guess at this.
+
+        It would have to prefer HTML whenever the plain part looked
+        thin, and the cost of being wrong is every message whose plain
+        part was fine -- its line structure, its quote markers and the
+        sender's own alignment, none of which survive the stripper.
+        """
+        rendered = render_message(corpus.stub_plain_alternative())
+
+        self.assertIn("requires an HTML-capable mail reader", rendered.body)
+        self.assertNotIn("Tuesday's meeting", rendered.body)
+
+    def test_asking_for_the_html_part_gets_the_message(self) -> None:
+        rendered = render_message(corpus.stub_plain_alternative(), prefer_html=True)
+
+        self.assertIn("Tuesday's meeting", rendered.body)
+        self.assertNotIn("requires an HTML-capable mail reader", rendered.body)
+        self.assertNotIn("<p>", rendered.body)
+
+    def test_a_message_says_whether_it_has_a_part_to_offer(self) -> None:
+        """What a front end needs to answer the key honestly.
+
+        Without it, pressing the key on a plain-text-only message
+        re-renders the same body and looks broken.
+        """
+        self.assertTrue(render_message(corpus.multipart_alternative()).has_html)
+        self.assertTrue(render_message(corpus.html_only()).has_html)
+        self.assertFalse(render_message(corpus.plain_text()).has_html)
+
+    def test_asking_for_a_part_that_is_not_there_changes_nothing(self) -> None:
+        plain = render_message(corpus.plain_text())
+        asked = render_message(corpus.plain_text(), prefer_html=True)
+
+        self.assertEqual(asked.body, plain.body)
+        self.assertEqual(asked.styled_body, plain.styled_body)
+
+    def test_the_html_part_brings_its_links(self) -> None:
+        raw = _plain_part_message(
+            "Read this in a browser.\n",
+            html="<p>Vote <a href='https://ballot.test/x'>here</a>.</p>",
+        )
+        rendered = render_message(raw, prefer_html=True)
+
+        self.assertEqual(rendered.links, (("web", "https://ballot.test/x"),))
+        self.assertIn("here", rendered.body)
+
+    def test_the_parts_are_numbered_as_they_always_were(self) -> None:
+        """Which part the body came from does not renumber the attachments.
+
+        The digits that open a part are the same in both views, because
+        the walk that finds them is the same walk.
+        """
+        raw = corpus.multipart_mixed_multi()
+        plain = render_message(raw)
+        asked = render_message(raw, prefer_html=True)
+
+        self.assertEqual(
+            [(a.index, a.filename) for a in asked.attachments],
+            [(a.index, a.filename) for a in plain.attachments],
+        )
+
+    def test_an_attached_message_does_not_supply_the_body(self) -> None:
+        """A forwarded message's HTML is not this message's HTML.
+
+        The walk reaches inside a ``message/rfc822`` part, so without
+        the nesting guard the key would answer with the attached
+        message's body in place of the one the reader is looking at.
+        """
+        inner = MIMEMultipart("alternative")
+        inner["From"] = "charlie@example.com"
+        inner["Subject"] = "The forwarded one"
+        inner.attach(MIMEText("Inner plain.\n", "plain", "utf-8"))
+        inner.attach(MIMEText("<p>Inner HTML.</p>", "html", "utf-8"))
+        outer = MIMEMultipart("mixed")
+        outer["From"] = corpus.FROM_ADDR
+        outer["Subject"] = "Fwd: The forwarded one"
+        outer.attach(MIMEText("See below.\n", "plain", "utf-8"))
+        outer.attach(MIMEMessage(inner))
+
+        rendered = render_message(outer.as_bytes(), prefer_html=True)
+
+        self.assertIn("See below.", rendered.body)
+        self.assertNotIn("Inner HTML.", rendered.body)
+        self.assertFalse(rendered.has_html)

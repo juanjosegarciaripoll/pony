@@ -1020,6 +1020,21 @@ const clientActions = {
     }
     window.open(`/message/body?${params}`, "_blank", "noopener");
   },
+  // The same part, read here as text, for a sender whose plain part is
+  // a stub. The server decides from the URL, so this is a navigation
+  // and not a fetch: the version being read survives a reload and the
+  // back button undoes the press.
+  view_html: () => {
+    const params = messageParams();
+    if (!params) {
+      say("Open a message first.", "warning");
+      return;
+    }
+    const data = here();
+    if (data.body !== "html") params.set("body", "html");
+    if (data.query) params.set("q", data.query);
+    go(`/message?${params}`);
+  },
   print_pdf: () => {
     const params = messageParams();
     if (!params) {

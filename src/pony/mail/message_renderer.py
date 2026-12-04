@@ -315,10 +315,33 @@ class RenderedMessage:
     # `Authentication-Results` header.  Both front ends and the printed
     # page show the same verdict, so it is decided once, here.
     authentication: MessageAuthentication = UNKNOWN_AUTHENTICATION
+    # Whether the message carries a `text/html` part of its own, whichever
+    # part this body came from.  It is what tells a reader offering
+    # `prefer_html` whether there is anything to offer: a message with no
+    # markup in it would answer the key with the body it is already
+    # showing, and saying so is better than appearing to do nothing.
+    has_html: bool = False
 
 
-def render_message(raw_bytes: bytes) -> RenderedMessage:
-    """Parse *raw_bytes* and return a ``RenderedMessage`` ready for display."""
+def render_message(raw_bytes: bytes, *, prefer_html: bool = False) -> RenderedMessage:
+    """Parse *raw_bytes* and return a ``RenderedMessage`` ready for display.
+
+    *prefer_html* reads the body from the ``text/html`` part even when
+    the message carries a plain-text one.  Senders exist whose plain
+    part is not the message: a stub telling the reader to use an
+    HTML-capable client, a single tracking line, or the markup itself
+    pasted in as source.  There is nothing to repair in such a part, and
+    the HTML beside it is the message the sender wrote.
+
+    It is a reader's override and not a heuristic.  Nothing decides this
+    automatically, because the plain part is the better body whenever it
+    is a real one -- it keeps the sender's line structure and its quote
+    markers, which the stripper cannot preserve -- and a rule that
+    guessed wrong would spoil the common case to rescue the rare one.
+    See :mod:`pony.mail.html_islands` for what *is* decided
+    automatically: markup pasted into an otherwise plain body, read
+    where it stands.
+    """
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
     assert isinstance(msg, EmailMessage)
 
@@ -328,7 +351,9 @@ def render_message(raw_bytes: bytes) -> RenderedMessage:
     cc = _header(msg, "Cc")
     date = _header(msg, "Date")
 
-    body, styled_body, links, attachments = _extract_body_and_attachments(msg)
+    body, styled_body, links, attachments, has_html = _extract_body_and_attachments(
+        msg, prefer_html=prefer_html
+    )
 
     return RenderedMessage(
         subject=subject,
@@ -344,6 +369,7 @@ def render_message(raw_bytes: bytes) -> RenderedMessage:
         message_id=_header(msg, "Message-ID"),
         references=_header(msg, "References"),
         authentication=parse_authentication(msg),
+        has_html=has_html,
     )
 
 
@@ -491,16 +517,25 @@ def _sentinels_to_plain(text: str, links: list[tuple[str, str]]) -> str:
 
 def _extract_body_and_attachments(
     msg: EmailMessage,
-) -> tuple[str, str, list[tuple[str, str]], list[AttachmentInfo]]:
+    *,
+    prefer_html: bool = False,
+) -> tuple[str, str, list[tuple[str, str]], list[AttachmentInfo], bool]:
     """Walk the MIME tree and collect the best plain-text body + attachments.
 
     ``message/rfc822`` parts (attached emails) are rendered as a header
     block separator in the body and listed as named attachments.  Their
     inner text and attachments are included naturally by the walk.
+
+    With *prefer_html*, the ``text/html`` part is read as the body even
+    where there is a plain one; see :func:`render_message`.  The last
+    element of the result says whether the message had such a part at
+    all, which is how a front end knows the override has anything to
+    offer.
     """
     body_parts: list[str] = []
     html_parts: list[str] = []
     attachments: list[AttachmentInfo] = []
+    has_html = False
     attach_index = 1
     # Track which parts are inside a message/rfc822 so we can skip
     # collecting HTML for inner messages (we already get their plain text).
@@ -570,21 +605,28 @@ def _extract_body_and_attachments(
                     text = unflow(text, delsp=_param(part, "delsp").lower() == "yes")
                 body_parts.append(text)
 
-        elif content_type == "text/html":
-            # Only as the body when there is no plain text at all.  A
-            # mislabelled plain part no longer needs this as an
-            # alternative to fall back on: its markup is read where it
-            # stands, island by island, so the two parts no longer
-            # compete to be the body.
-            if not body_parts and not in_nested:
-                payload = part.get_payload(decode=True)
-                if isinstance(payload, bytes):
+        elif content_type == "text/html" and not in_nested:
+            payload = part.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                has_html = True
+                # Collected as the body when there is no plain text at
+                # all, or when the reader asked for this part by name.  A
+                # mislabelled plain part no longer needs this as an
+                # alternative to fall back on: its markup is read where
+                # it stands, island by island, so the two parts do not
+                # compete to be the body.  An *empty* plain part is a
+                # different matter, and `prefer_html` is how a reader
+                # says so.
+                if prefer_html or not body_parts:
                     charset = part.get_content_charset() or "utf-8"
                     html_parts.append(payload.decode(charset, errors="replace"))
 
     links: list[tuple[str, str]] = []
-    plain = "\n".join(body_parts)
-    if body_parts:
+    if html_parts and (prefer_html or not body_parts):
+        styled_raw, links = _strip_html("\n".join(html_parts))
+        styled_body = _inject_plaintext_links(styled_raw, links)
+        body = _sentinels_to_plain(styled_body, links)
+    elif body_parts:
         # Plain text, with any island of pasted HTML in it read as HTML
         # where it stands.  The decision is per island, so a message
         # that is prose and quoted replies with a signature block at the
@@ -593,17 +635,13 @@ def _extract_body_and_attachments(
         # that is markup from end to end becomes one island and is read
         # as HTML entire, which is the same answer as handing it to the
         # stripper whole.
-        styled_raw = strip_html_islands(plain, _strip_html, links)
-        styled_body = _inject_plaintext_links(styled_raw, links)
-        body = _sentinels_to_plain(styled_body, links)
-    elif html_parts:
-        styled_raw, links = _strip_html("\n".join(html_parts))
+        styled_raw = strip_html_islands("\n".join(body_parts), _strip_html, links)
         styled_body = _inject_plaintext_links(styled_raw, links)
         body = _sentinels_to_plain(styled_body, links)
     else:
         body = styled_body = "(no readable content)"
 
-    return body, styled_body, links, attachments
+    return body, styled_body, links, attachments, has_html
 
 
 # `white-space: pre`, `pre-wrap` and `pre-line` all keep the newlines a

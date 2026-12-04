@@ -1003,6 +1003,48 @@ async def test_eml_viewer_screen_open_browser_delegates() -> None:
         panel.open_in_browser.assert_called_once_with()
 
 
+async def test_eml_viewer_screen_reads_the_html_part_on_request() -> None:
+    """``W`` in the viewer, pressed for real.
+
+    A saved or attached message arrives with whatever its sender wrote,
+    stub plain part and all, so the viewer offers the same escape the
+    reader does.
+    """
+    from textual.widgets import Static
+
+    from pony.tui.mail.screens.eml_viewer_screen import EmlViewerScreen
+    from pony.tui.mail.widgets.message_view import MessageViewPanel
+
+    app = EmlViewerApp(raw_bytes=corpus.stub_plain_alternative())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, EmlViewerScreen)
+        panel = app.screen.query_one(MessageViewPanel)
+
+        def shown() -> str:
+            return str(panel.query_one("#content", Static).render())
+
+        assert "requires an HTML-capable mail reader" in shown()
+        await pilot.press("W")
+        await pilot.pause()
+        assert "Tuesday's meeting" in shown()
+        assert panel.border_subtitle == "HTML part"
+
+
+async def test_eml_viewer_screen_says_when_there_is_no_html_part() -> None:
+    from pony.tui.mail.screens.eml_viewer_screen import EmlViewerScreen
+
+    app = EmlViewerApp(raw_bytes=corpus.plain_text())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, EmlViewerScreen)
+        notices: list[str] = []
+        screen.notify = lambda msg, **_kw: notices.append(str(msg))  # type: ignore[assignment,method-assign]
+        screen.action_view_html()
+        assert any("no HTML part" in note for note in notices), notices
+
+
 async def test_eml_viewer_screen_opens_nested_message() -> None:
     """An RFC 822 attachment opens as another viewer on the screen stack."""
     from pony.tui.mail.screens.eml_viewer_screen import EmlViewerScreen

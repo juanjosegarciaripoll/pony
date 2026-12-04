@@ -1983,6 +1983,25 @@ class MainScreen(Screen[None]):
     def action_open_browser(self) -> None:
         self.open_current_in_browser()
 
+    def action_view_html(self) -> None:
+        """Read the open message from its HTML part, or back again.
+
+        This one acts on the pane rather than on the cursor, unlike
+        every other message key: it changes how what is open is drawn,
+        and there is nothing to draw differently about a message that is
+        not open.
+        """
+        view = self.query_one(MessageViewPanel)
+        if not view.display or view.raw_bytes is None:
+            self.app.notify("Open a message first.", severity="warning")
+            return
+        showing = view.show_html_part()
+        if showing is None:
+            self.app.notify(
+                "This message has no HTML part — what you see is all it sent.",
+                severity="warning",
+            )
+
     def open_current_in_browser(self) -> None:
         import webbrowser
 

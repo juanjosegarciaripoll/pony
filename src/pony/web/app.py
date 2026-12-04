@@ -529,6 +529,12 @@ async def _message_page(services: WebServices, request: Request) -> Response:
                 message=message,
                 query=query,
                 notices=notices,
+                # Which part the body is read from, as the reader's `W`
+                # and the pane's own link ask for it.  A query parameter
+                # because it is this page's state: a reload, a link and
+                # the back button all have to land on the version that
+                # was being read.
+                prefer_html=request.query_params.get("body") == "html",
             ),
         ),
     )
@@ -960,6 +966,7 @@ CLIENT_ACTIONS = frozenset(
         "edit_draft",
         "browse_contacts",
         "open_browser",
+        "view_html",
         "print_pdf",
         "show_sender_check",
         "save_message",

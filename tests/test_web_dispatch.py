@@ -646,6 +646,14 @@ def test_every_url_the_module_builds_is_answered_with_what_it_asked_for() -> Non
         opened = client.get(urls.message_url(ref))
         assert opened.status_code == 200
         assert page_data(opened.text)["message"] == str(ref.id)
+        # And the same page read from the message's HTML part, which
+        # `W` and the pane's own link both ask for: the page says which
+        # version it is, and that is what the script reads to turn the
+        # key back again.
+        from_html = client.get(urls.message_url(ref, body="html"))
+        assert from_html.status_code == 200
+        assert page_data(from_html.text)["body"] == "html"
+        assert page_data(opened.text)["body"] == ""
         # The HTML version, the raw bytes and an attachment all resolve.
         assert client.get(urls.body_url(ref)).status_code == 200
         assert client.get(urls.raw_url(ref)).status_code == 200

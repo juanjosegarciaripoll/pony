@@ -161,6 +161,9 @@ as written, and so are `a < b`, `<https://example.test>` and the
 `<someone@example.test>` in a forwarded header block — the scanner knows
 tag names, so an address in angle brackets is never mistaken for one.
 
+A separate `text/html` part is a different case and needs a key: see
+++shift+w++ under [Reading attachments](#reading-attachments).
+
 ### Who the message is from
 
 The `From` line carries one character — a padlock:
@@ -545,11 +548,31 @@ attachments.
 | ++shift+o++ | Ask which part to open, listing them with sizes; ++asterisk++ opens every one |
 | ++shift+s++ | Ask which part to save, same list and same ++asterisk++ |
 | ++w++ | Open the full raw message as HTML in the default browser |
+| ++shift+w++ | Read the body from the message's `text/html` part instead, here in the pane; press it again to come back |
 
 !!! tip
-    The ++w++ (web view) key writes a temporary HTML file and opens it in your
-    default browser. Useful for HTML-heavy newsletters that the plain-text
-    renderer does not do justice.
+    The ++w++ (web view) key serves the message's own HTML over loopback and
+    opens it in your default browser — nothing is written to disk. Useful for
+    HTML-heavy newsletters that the plain-text renderer does not do justice.
+
+!!! tip "When the plain-text part is not the message"
+    Some senders fill `text/plain` with a stub — "this message requires an
+    HTML-capable reader", a tracking line, a *view in your browser* link — and
+    write the message itself into `text/html`. Nothing about such a part is
+    malformed, so Pony cannot tell it from a short message and shows it as it
+    is. ++shift+w++ is how you say otherwise: it reads the same body from the
+    HTML part, as text, in the pane you are already in. The pane labels itself
+    *HTML part* while it does, and the choice lasts for that one message —
+    every other message opens with its own best body, because a real plain
+    part keeps the line breaks and quote markers that the HTML stripper
+    cannot.
+
+    Markup *pasted into* an otherwise plain message needs no key: it is read
+    where it stands (see [HTML pasted into a plain-text
+    message](#html-pasted-into-a-plain-text-message)).
+
+    The browser front end has the same key, and a **HTML body** link beside
+    **HTML version** for a reader with no keyboard.
 
 ---
 

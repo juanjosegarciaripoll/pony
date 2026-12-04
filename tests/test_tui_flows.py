@@ -4154,3 +4154,135 @@ async def test_quitting_while_a_sync_runs_does_not_wait_it_out() -> None:
     finally:
         ImapSyncService.sync = original  # type: ignore[method-assign]
         release.set()
+
+
+async def test_shift_w_reads_the_open_message_from_its_html_part() -> None:
+    """The key the reader reaches for when the plain part is a stub.
+
+    Pressed for real rather than called, because the key is the feature:
+    `w` already hands the markup to a browser, and this is the same part
+    read here. Pressing it again comes back, and the pane says which
+    version is on the screen -- otherwise the only way to tell is to
+    recognise the sender's own words.
+    """
+    from corpus import stub_plain_alternative
+
+    folder = FolderRef(account_name="acct", folder_name="INBOX")
+    app, _cfg, _paths, _index, _mirrors = build_pony_app(
+        label="html-body",
+        seed=[(folder, stub_plain_alternative())],
+    )
+    async with app.run_test() as pilot:
+        await _select_first_inbox(pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        view = app.screen.query_one(MessageViewPanel)
+
+        def shown() -> str:
+            from textual.widgets import Static
+
+            return str(view.query_one("#content", Static).render())
+
+        assert "requires an HTML-capable mail reader" in shown()
+        assert view.border_subtitle == ""
+
+        await pilot.press("W")
+        await pilot.pause()
+        assert "Tuesday's meeting" in shown()
+        assert "requires an HTML-capable mail reader" not in shown()
+        assert view.border_subtitle == "HTML part"
+
+        await pilot.press("W")
+        await pilot.pause()
+        assert "requires an HTML-capable mail reader" in shown()
+        assert view.border_subtitle == ""
+
+
+async def test_the_html_part_is_asked_for_one_message_at_a_time() -> None:
+    """Opening another message goes back to its own best body.
+
+    The override answers a sender, not a preference: the plain part is
+    the better body wherever it is a real one, so carrying the choice
+    from one message to the next would quietly spoil the rest of the
+    folder.
+    """
+    from corpus import stub_plain_alternative
+    from textual.widgets import Static
+
+    folder = FolderRef(account_name="acct", folder_name="INBOX")
+    app, _cfg, _paths, _index, _mirrors = build_pony_app(
+        label="html-body-per-message",
+        seed=[
+            (folder, stub_plain_alternative()),
+            (folder, _custom_plain("Plain and sufficient", body="Nothing but text.")),
+        ],
+    )
+    async with app.run_test() as pilot:
+        await _select_first_inbox(pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        view = app.screen.query_one(MessageViewPanel)
+        if "requires an HTML-capable mail reader" not in str(
+            view.query_one("#content", Static).render()
+        ):
+            # The newest message sorts first; step to the other one.
+            await pilot.press("n")
+            await pilot.pause()
+        await pilot.press("W")
+        await pilot.pause()
+        assert view.border_subtitle == "HTML part"
+
+        await pilot.press("n")
+        await pilot.pause()
+        assert view.border_subtitle == ""
+        assert "Nothing but text." in str(view.query_one("#content", Static).render())
+
+
+async def test_shift_w_says_so_when_there_is_no_html_part_to_read() -> None:
+    """A key that cannot help here has to say which it is.
+
+    Re-rendering the same body would leave the reader pressing it
+    again, wondering whether the key or the message is at fault.
+    """
+    folder = FolderRef(account_name="acct", folder_name="INBOX")
+    app, _cfg, _paths, _index, _mirrors = build_pony_app(
+        label="html-body-absent",
+        seed=[(folder, _custom_plain("Text only", body="Nothing but text."))],
+    )
+    async with app.run_test() as pilot:
+        await _select_first_inbox(pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        notifications = _capture_notifications(app)
+
+        await pilot.press("W")
+        await pilot.pause()
+        assert any("no HTML part" in note for note in notifications), notifications
+        assert app.screen.query_one(MessageViewPanel).border_subtitle == ""
+
+
+async def test_shift_w_with_the_reader_closed_says_to_open_a_message() -> None:
+    """There is nothing to draw differently about a message not on screen.
+
+    This key is the one that acts on the pane rather than on the cursor,
+    so with the pane shut it has no target at all.
+    """
+    folder = FolderRef(account_name="acct", folder_name="INBOX")
+    app, _cfg, _paths, _index, _mirrors = build_pony_app(
+        label="html-body-closed",
+        seed=[(folder, _custom_plain("Text only", body="Nothing but text."))],
+    )
+    async with app.run_test() as pilot:
+        await _select_first_inbox(pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("q")  # close_message, from the open-message surface
+        await pilot.pause()
+        assert app.screen.query_one(MessageViewPanel).display is False
+        notifications = _capture_notifications(app)
+
+        await pilot.press("W")
+        await pilot.pause()
+        assert any("Open a message first" in note for note in notifications), (
+            notifications
+        )
