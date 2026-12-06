@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import mailbox
 import unittest
+from contextlib import AbstractContextManager
 from email.message import EmailMessage
 from pathlib import Path
+from unittest import mock
 from uuid import uuid4
 
 from conftest import TMP_ROOT
@@ -13,6 +15,7 @@ from conftest import TMP_ROOT
 from pony.mail.domain import FolderRef, MessageFlag
 from pony.mail.protocols import MirrorRepository
 from pony.mail.storage import (
+    _MBOX_LINESEP,
     MaildirMirrorRepository,
     MboxMirrorRepository,
     _build_mbox_toc,
@@ -1351,3 +1354,312 @@ class PendingWriteBoundTestCase(unittest.TestCase):
             len(mirror.list_messages(folder=folder)),
             _MAX_PENDING_WRITES * 4,
         )
+
+
+def _subject_of(raw: bytes) -> str:
+    """The Subject of a raw message, for identifying one in a test."""
+    for line in raw.split(b"\n"):
+        if line.startswith(b"Subject:"):
+            return line.split(b":", 1)[1].decode().strip()
+    return ""
+
+
+class _RewriteCounter:
+    """Counts the mbox flushes that copy the whole file.
+
+    ``_singlefileMailbox.flush`` returns after an ``fsync`` when messages
+    were only appended, and copies every message into a replacement file
+    when any was *set*.  A tombstone is a set, so the difference between
+    the two is the difference between a free commit and a whole rewrite
+    of the folder -- which is the thing these tests are about, and is
+    invisible from the outside.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __enter__(self) -> _RewriteCounter:
+        original = mailbox._singlefileMailbox.flush  # noqa: SLF001
+        counter = self
+
+        def flush(mailbox_self: mailbox._singlefileMailbox) -> None:  # noqa: SLF001
+            if mailbox_self._pending:  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
+                counter.count += 1
+            original(mailbox_self)
+
+        self._patch = mock.patch.object(
+            mailbox._singlefileMailbox,  # noqa: SLF001
+            "flush",
+            flush,
+        )
+        self._patch.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._patch.stop()
+
+
+class MboxTocCacheTest(unittest.TestCase):
+    """The table of contents is cached beside the mbox it describes.
+
+    Building one reads the whole file twice: a pass for the ``From ``
+    boundaries and a scattered one over every message's header block for
+    its deleted mark.  On a three-gigabyte archive folder that is 2.5 s
+    plus 8.2 s, and it was paid on the first access to the folder in
+    every run -- for a table that is a pure function of the file's bytes
+    and so never needed recomputing at all.
+
+    Validity is ``(st_size, st_mtime_ns)``, which is what makes a cache
+    safe to keep beside data: a mismatch is ignored and rebuilt, so
+    every failure here is a slow read rather than a wrong one.
+    """
+
+    folder = FolderRef(account_name="personal", folder_name="INBOX")
+
+    def _seed(self, label: str, count: int = 4) -> Path:
+        root = TMP_ROOT / "mbox-toc-cache" / f"{label}-{uuid4().hex}"
+        root.mkdir(parents=True, exist_ok=True)
+        writer = MboxMirrorRepository(account_name="personal", root_dir=root)
+        for index in range(count):
+            writer.store_message(
+                folder=self.folder,
+                raw_message=_rfc5322_message_bytes(f"M{index}", f"<m{index}@x>"),
+            )
+        writer.flush_writes()
+        return root
+
+    @staticmethod
+    def _cache_file(root: Path) -> Path:
+        return root / "INBOX.mbox.toc"
+
+    @staticmethod
+    def _no_scanning() -> AbstractContextManager[mock.MagicMock]:
+        """Fail the test if the file gets scanned."""
+        return mock.patch(
+            "pony.mail.storage._build_mbox_toc",
+            side_effect=AssertionError("the mbox was scanned again"),
+        )
+
+    def test_opening_a_folder_writes_the_sidecar(self) -> None:
+        root = self._seed("written")
+        self._cache_file(root).unlink()
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 4)
+        self.assertTrue(self._cache_file(root).exists())
+
+    def test_a_later_open_does_not_scan_the_file(self) -> None:
+        """The whole point: the second run of the day pays nothing."""
+        root = self._seed("reused")
+        with self._no_scanning():
+            reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+            keys = reader.list_messages(folder=self.folder)
+            subjects = [
+                _subject_of(
+                    reader.get_message_bytes(folder=self.folder, storage_key=key)
+                )
+                for key in keys
+            ]
+        self.assertEqual(keys, ("0", "1", "2", "3"))
+        self.assertEqual(subjects, ["M0", "M1", "M2", "M3"])
+
+    def test_a_cache_describing_a_different_file_is_ignored(self) -> None:
+        """Another writer appended, so the cached offsets are short."""
+        root = self._seed("stale")
+        path = root / "INBOX.mbox"
+        with path.open("ab") as handle:
+            handle.write(
+                _MBOX_LINESEP
+                + b"From extra@x Mon Jan  1 00:00:00 2020\n"
+                + b"Subject: M4\n\nbody\n"
+            )
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 5)
+
+    def test_a_corrupt_cache_is_rebuilt_rather_than_trusted(self) -> None:
+        root = self._seed("corrupt")
+        self._cache_file(root).write_bytes(b"not a table of contents")
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 4)
+
+    def test_a_truncated_cache_is_rebuilt_rather_than_trusted(self) -> None:
+        """Right stamp, missing body: the length check is what catches it."""
+        root = self._seed("truncated")
+        cache = self._cache_file(root)
+        cache.write_bytes(cache.read_bytes()[:-8])
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 4)
+
+    def test_a_cache_that_cannot_be_written_costs_only_the_scan(self) -> None:
+        """What a read-only mirror looks like from here."""
+        root = self._seed("unwritable")
+        cache = self._cache_file(root)
+        cache.unlink()
+        # A directory where the file belongs: every read and every write
+        # of it raises, which is the shape of the failure to survive.
+        cache.mkdir()
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 4)
+
+    def test_the_deleted_marks_come_back_from_the_cache(self) -> None:
+        """A tombstone is part of the table, so it has to round-trip.
+
+        Without it a cached open would show a deleted message as present
+        -- the one way this cache could be worse than no cache at all.
+        """
+        root = self._seed("tombstones")
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        mirror.delete_message(folder=self.folder, storage_key="1")
+        mirror.flush_writes()
+
+        with self._no_scanning():
+            reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+            self.assertEqual(reader.list_messages(folder=self.folder), ("0", "2", "3"))
+
+    def test_a_compaction_leaves_a_cache_for_the_file_it_wrote(self) -> None:
+        root = self._seed("compacted")
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        mirror.delete_message(folder=self.folder, storage_key="1")
+        mirror.flush_writes()
+
+        compactor = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(
+            compactor.compact_folder(folder=self.folder),
+            {"0": "0", "2": "1", "3": "2"},
+        )
+
+        with self._no_scanning():
+            reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+            keys = reader.list_messages(folder=self.folder)
+            subjects = [
+                _subject_of(
+                    reader.get_message_bytes(folder=self.folder, storage_key=key)
+                )
+                for key in keys
+            ]
+        self.assertEqual(keys, ("0", "1", "2"))
+        self.assertEqual(subjects, ["M0", "M2", "M3"])
+
+
+class MboxMoveDefersItsRewriteTest(unittest.TestCase):
+    """A move tombstones the source, and a tombstone costs a rewrite.
+
+    Flushing inside the move therefore rewrote the whole source file
+    once per message moved -- 5.6 s each on a three-gigabyte archive
+    folder, so four and a half minutes to delete fifty marked messages.
+    Deletion already deferred its flush for exactly this reason; moving
+    did not, and `mailbox_ops.flush_mirror` is where the batch lands.
+    """
+
+    folder = FolderRef(account_name="personal", folder_name="INBOX")
+
+    def _seed(self, count: int) -> tuple[Path, list[str]]:
+        root = TMP_ROOT / "mbox-move-flush" / uuid4().hex
+        root.mkdir(parents=True, exist_ok=True)
+        writer = MboxMirrorRepository(account_name="personal", root_dir=root)
+        writer.create_folder(account_name="personal", folder_name="Archive")
+        keys = [
+            writer.store_message(
+                folder=self.folder,
+                raw_message=_rfc5322_message_bytes(f"M{index}", f"<m{index}@x>"),
+            )
+            for index in range(count)
+        ]
+        writer.flush_writes()
+        return root, keys
+
+    def test_five_moves_rewrite_the_source_once(self) -> None:
+        root, keys = self._seed(5)
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+
+        with _RewriteCounter() as rewrites:
+            for key in keys:
+                mirror.move_message_to_folder(
+                    folder=self.folder,
+                    storage_key=key,
+                    target_folder="Archive",
+                )
+            self.assertEqual(rewrites.count, 0, "the move must not commit")
+            mirror.flush_writes()
+            self.assertEqual(rewrites.count, 1, "the batch must commit once")
+
+    def test_the_moves_all_land_once_the_batch_commits(self) -> None:
+        """Deferred is not lost: a later process sees every one of them."""
+        root, keys = self._seed(5)
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        for key in keys:
+            mirror.move_message_to_folder(
+                folder=self.folder,
+                storage_key=key,
+                target_folder="Archive",
+            )
+        mirror.flush_writes()
+
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        archive = FolderRef(account_name="personal", folder_name="Archive")
+        self.assertEqual(reader.list_messages(folder=self.folder), ())
+        moved = [
+            _subject_of(reader.get_message_bytes(folder=archive, storage_key=key))
+            for key in reader.list_messages(folder=archive)
+        ]
+        self.assertEqual(sorted(moved), ["M0", "M1", "M2", "M3", "M4"])
+
+
+class MboxCompactionFidelityTest(unittest.TestCase):
+    """Compaction copies bytes rather than re-serialising messages.
+
+    Parsing every survivor into a ``mailbox.mboxMessage`` and writing it
+    back held the whole folder in memory at once -- measured at 1.11
+    times the file's size, so a six-gigabyte archive folder asked for
+    seven gigabytes and was killed before it finished on a box with two.
+    It also cannot be trusted to give back what it was handed: the
+    envelope line here is not ASCII, and the parser that reads it
+    replaces what it cannot decode.
+    """
+
+    folder = FolderRef(account_name="personal", folder_name="INBOX")
+
+    #: A ``From `` line with a non-ASCII address in it, which is read
+    #: back with ``errors="replace"`` and so cannot survive a parse.
+    _MESSAGES = (
+        b"From alvaro@example.com Mon Jan  1 00:00:00 2020\n"
+        b"From: alvaro@example.com\nSubject: M0\n\nfirst body\n",
+        b"From dup@example.com Mon Jan  1 00:00:00 2020\n"
+        b"From: dup@example.com\nSubject: M1\n\nsecond body\n",
+        b"From \xc3\xa1lvaro@example.com Mon Jan  1 00:00:00 2020\n"
+        b"From: \xc3\xa1lvaro@example.com\nSubject: M2\n\nthird body\n",
+    )
+
+    def test_every_survivor_keeps_its_bytes_exactly(self) -> None:
+        root = TMP_ROOT / "mbox-compact-bytes" / uuid4().hex
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "INBOX.mbox"
+        path.write_bytes(_MBOX_LINESEP.join(self._MESSAGES))
+
+        before = path.read_bytes()
+        before_toc, _next, _length, _deleted = _build_mbox_toc(path)
+        expected = [
+            before[start:stop]
+            for key, (start, stop) in sorted(before_toc.items())
+            if key != 1
+        ]
+
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        mirror.delete_message(folder=self.folder, storage_key="1")
+        mirror.flush_writes()
+        compactor = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(
+            compactor.compact_folder(folder=self.folder), {"0": "0", "2": "1"}
+        )
+
+        after = path.read_bytes()
+        after_toc, _next, _length, after_deleted = _build_mbox_toc(path)
+        got = [after[start:stop] for _key, (start, stop) in sorted(after_toc.items())]
+        self.assertEqual(got, expected)
+        self.assertEqual(after_deleted, set())
+        # The non-ASCII envelope line is the one a parse would have eaten.
+        self.assertIn(b"\xc3\xa1lvaro@example.com", after)

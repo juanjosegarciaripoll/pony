@@ -862,13 +862,22 @@ def run_dedup_folder(
         raise SystemExit(f"No account named {account!r} in config.")
     mirror = build_mirror(acct)
     folder_ref = FolderRef(account_name=account, folder_name=folder)
+    # An account with no IMAP side never has a UID on any row -- nothing
+    # assigns one -- so asking for one skips the whole folder and reports
+    # no duplicates however many it holds.  See `dedupe.plan_duplicates`.
+    has_server = find_imap_account(config, account) is not None
 
     now = datetime.now(tz=UTC)
     with index.connection():
         # Read and write inside the same connection so the snapshot is
         # consistent: a concurrent sync cannot alter flags between the
         # read and the upsert.
-        plan = plan_duplicates(index=index, mirror=mirror, folder=folder_ref)
+        plan = plan_duplicates(
+            index=index,
+            mirror=mirror,
+            folder=folder_ref,
+            require_uid=has_server,
+        )
         if not plan.groups:
             print(f"No duplicates found in {account}/{folder}.")
             _print_dedup_caveats(plan)
@@ -879,11 +888,11 @@ def run_dedup_folder(
             flags = (
                 ",".join(sorted(f.value for f in group.keep.local_flags)) or "(none)"
             )
-            loser_uids = ", ".join(str(m.uid) for m in group.trash)
+            losing = ", ".join(_copy_label(m) for m in group.trash)
             print(
                 f"  {group.label}\n"
-                f"    keep uid={group.keep.uid} flags=[{flags}]\n"
-                f"    trash uid(s): {loser_uids}"
+                f"    keep {_copy_label(group.keep)} flags=[{flags}]\n"
+                f"    trash: {losing}"
             )
 
         n_losers = plan.message_count
@@ -901,10 +910,17 @@ def run_dedup_folder(
             f"\nAbout to trash {n_losers} message(s) in {n_groups} group(s) "
             f"from {account}/{folder}."
         )
-        print(
-            "The next `pony sync` expunges them from the server.  They stay "
-            "recoverable locally until trash retention expires."
-        )
+        if has_server:
+            print(
+                "The next `pony sync` expunges them from the server.  They stay "
+                "recoverable locally until trash retention expires."
+            )
+        else:
+            print(
+                "This account has no server side, so there is no sync to undo "
+                "it: the copies go now, and `pony folder compact` reclaims the "
+                "space they held."
+            )
         if not sys.stdin.isatty():
             print(
                 "Refusing to trash messages without confirmation -- "
@@ -928,16 +944,116 @@ def run_dedup_folder(
         # point is that another copy survives.  Moving redundant copies
         # into the trash folder would only queue them to be deleted
         # again in thirty days.
-        delete_messages_permanently(
-            Mailboxes(config=config, index=index, mirrors={}),
+        # The mirror goes in, not an empty mapping: on an account with
+        # no IMAP side this is what actually removes the copy, and
+        # without it the action has nothing to remove it from.
+        outcome = delete_messages_permanently(
+            Mailboxes(config=config, index=index, mirrors={account: mirror}),
             losers,
             now=now,
         )
+    for notice in outcome.notices:
+        print(notice.text)
 
-    print(
-        f"\nTrashed {n_losers} message(s) in {n_groups} group(s)."
+    tail = (
         "  Run `pony sync` to propagate deletions to the server."
+        if has_server
+        else "  Run `pony folder compact` to reclaim the space."
     )
+    print(f"\nDeleted {outcome.changed} message(s) in {n_groups} group(s).{tail}")
+    return 0
+
+
+def _copy_label(message: IndexedMessage) -> str:
+    """How to name one copy in a plan.
+
+    A UID when the message has one.  An account with no IMAP side never
+    does, and ``uid=None`` names nothing a reader could check, so those
+    are named by the storage key -- which for an mbox is the message's
+    position in the file.
+    """
+    if message.uid is not None:
+        return f"uid={message.uid}"
+    return f"key={message.storage_key}"
+
+
+def run_compact_folder(
+    *,
+    paths: AppPaths,
+    config_path: Path | None,
+    account: str,
+    folder: str | None,
+) -> int:
+    """Reclaim the space deleted messages still hold in an mbox mirror.
+
+    Deleting from an mbox marks the message rather than removing it, so
+    that the ordinals of everything after it do not move -- an ordinal
+    *is* the index's key for the message, and a removal would shift
+    every key after it silently, on the next open, long after the index
+    recorded them.  Something therefore has to come back and reclaim the
+    space, and there was exactly one such thing: the retention sweep
+    inside an IMAP sync.  An account with no server side never runs one,
+    so its mirror only ever grew -- which is also why a deduplication
+    there freed nothing.
+
+    The mirror reports how the surviving keys moved and the index is
+    remapped in the same transaction, so the numbering never shifts
+    under a row that was written long ago.
+    """
+    from ..mail.storage import encode_folder_name
+
+    paths.ensure_runtime_dirs()
+    config = require_config(config_path)
+    index = open_index(paths)
+
+    acct = next((a for a in config.accounts if a.name == account), None)
+    if acct is None:
+        raise SystemExit(f"No account named {account!r} in config.")
+    if acct.mirror.format != "mbox":
+        print(
+            f"Account {account!r} has a {acct.mirror.format} mirror, where a "
+            "deletion removes the file at once.  Nothing to reclaim."
+        )
+        return 0
+    mirror = build_mirror(acct)
+
+    if folder is None:
+        targets = list(mirror.list_folders(account_name=account))
+    else:
+        targets = [FolderRef(account_name=account, folder_name=folder)]
+
+    def _size_of(folder_name: str) -> int:
+        path = acct.mirror.path / f"{encode_folder_name(folder_name)}.mbox"
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    freed = 0
+    compacted = 0
+    for folder_ref in targets:
+        name = folder_ref.folder_name
+        before = _size_of(name)
+        try:
+            remap = mirror.compact_folder(folder=folder_ref)
+        except Exception as exc:  # noqa: BLE001 — report and keep going
+            print(f"{name}: could not compact — {exc}")
+            continue
+        if not remap:
+            continue
+        with index.connection():
+            changed = index.remap_storage_keys(folder=folder_ref, remap=remap)
+        saved = before - _size_of(name)
+        freed += saved
+        compacted += 1
+        print(
+            f"{name}: {len(remap)} message(s) kept, {changed} row(s) remapped, "
+            f"{saved / 1e6:.1f} MB reclaimed."
+        )
+    if not compacted:
+        print("Nothing to reclaim.")
+        return 0
+    print(f"\nCompacted {compacted} folder(s), {freed / 1e6:.1f} MB reclaimed.")
     return 0
 
 

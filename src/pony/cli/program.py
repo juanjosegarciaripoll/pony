@@ -381,7 +381,18 @@ def build_parser() -> argparse.ArgumentParser:
     folder_dedup.add_argument(
         "--apply",
         action="store_true",
-        help="Mark duplicates TRASHED; without this flag the command is a dry-run.",
+        help="Delete the duplicates; without this flag the command is a dry-run.",
+    )
+
+    folder_compact = folder_subparsers.add_parser(
+        "compact",
+        help="Reclaim the space deleted messages still hold in an mbox mirror.",
+    )
+    folder_compact.add_argument("account", help="Account name.")
+    folder_compact.add_argument(
+        "folder",
+        nargs="?",
+        help="Folder to compact; every folder of the account when omitted.",
     )
 
     folder_mirror = folder_subparsers.add_parser(
@@ -632,6 +643,7 @@ def _dispatch(
         run_account_add,
         run_account_set_password,
         run_account_test,
+        run_compact_folder,
         run_compose,
         run_config_edit,
         run_config_show,
@@ -795,6 +807,15 @@ def _dispatch(
             account=dedup_account,
             folder=args.folder,
             apply=args.apply,
+        )
+    if args.command == "folder" and args.folder_command == "compact":
+        compact_account = args.account
+        assert compact_account is not None
+        return run_compact_folder(
+            paths=paths,
+            config_path=args.config,
+            account=compact_account,
+            folder=args.folder,
         )
     if args.command == "folder" and args.folder_command == "mirror":
         return run_mirror_folder(

@@ -37,7 +37,7 @@ from ....mail.composer import (
     resumed_draft,
 )
 from ....mail.contact_actions import contact_for_address, harvest_folder
-from ....mail.dedupe import plan_duplicates, trashed_duplicate
+from ....mail.dedupe import plan_duplicates
 from ....mail.domain import (
     AccountConfig,
     AnyAccount,
@@ -1442,10 +1442,16 @@ class MainScreen(Screen[None]):
             return
 
         mirror = self._mirrors[folder_ref.account_name]
+        # An account with no IMAP side has no UIDs to weigh copies by --
+        # nothing ever assigns one -- so requiring one there skips every
+        # row in the folder and reports no duplicates however many it
+        # holds.  See `dedupe.plan_duplicates`.
+        has_server = isinstance(account, AccountConfig)
         plan = plan_duplicates(
             index=self._index,
             mirror=mirror,
             folder=folder_ref,
+            require_uid=has_server,
         )
         if not plan.groups:
             detail = ""
@@ -1471,15 +1477,23 @@ class MainScreen(Screen[None]):
                 return
             trashed = self._apply_dedupe_plan(plan)
             self._reload_keeping_cursor(folder_ref)
+            # What happened differs by account, so say which: a copy on
+            # a server is queued for the next sync to expunge, while one
+            # on a local account is gone already.
+            tail = (
+                "  Sync to expunge them."
+                if has_server
+                else "  Run `pony folder compact` to reclaim the space."
+            )
             if trashed != expected:
                 self.app.notify(  # pyright: ignore[reportUnknownMemberType]
-                    f"Trashed {trashed} of {expected} duplicate(s) — the rest "
+                    f"Deleted {trashed} of {expected} duplicate(s) — the rest "
                     "changed while the prompt was open.",
                     severity="warning",
                 )
                 return
             self.app.notify(  # pyright: ignore[reportUnknownMemberType]
-                f"Trashed {trashed} duplicate(s).  Sync to expunge them.",
+                f"Deleted {trashed} duplicate(s).{tail}",
             )
 
         self.app.push_screen(  # pyright: ignore[reportUnknownMemberType]
@@ -1492,15 +1506,23 @@ class MainScreen(Screen[None]):
         )
 
     def _apply_dedupe_plan(self, plan: DuplicatePlan) -> int:
-        """Mark the plan's redundant copies TRASHED; return how many.
+        """Delete the plan's redundant copies; return how many.
 
         Each row is re-read first: a sync may have run while the
         confirmation prompt was open, and a row that moved, gained a
         new UID or was already trashed is no longer the copy the user
         agreed to delete.
+
+        The deleting is `mailbox_actions.delete_messages_permanently`',
+        not a second spelling of it here.  What "permanently" does
+        differs between an account with an IMAP side and one without --
+        a request for the next sync against an outright deletion -- and
+        a private copy of the row projection only ever knew the first,
+        so a dedupe of a local folder hid its duplicates and freed
+        nothing.
         """
         now = datetime.now(tz=UTC)
-        trashed = 0
+        doomed: list[IndexedMessage] = []
         with self._index.connection():
             for group in plan.groups:
                 for message in group.trash:
@@ -1515,11 +1537,17 @@ class MainScreen(Screen[None]):
                         or current.storage_key != message.storage_key
                     ):
                         continue
-                    self._index.update_message(
-                        message=trashed_duplicate(current, now=now)
-                    )
-                    trashed += 1
-        return trashed
+                    doomed.append(current)
+            if not doomed:
+                return 0
+            # Nested inside the read's transaction, which `connection`
+            # documents as a unit of work within it: the rows deleted
+            # are the rows just re-read, with nothing in between.
+            return mailbox_actions.delete_messages_permanently(
+                self._mailboxes,
+                doomed,
+                now=now,
+            ).changed
 
     def action_mark_all_read(self) -> None:
         """Mark every message in the current folder as read."""

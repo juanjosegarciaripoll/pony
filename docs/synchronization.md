@@ -611,7 +611,29 @@ durable.
 `compact_folder` reclaims the space. It is the only operation that renumbers,
 and it returns `{old_key: new_key}` for every survivor so the caller can update
 the index in the same transaction rather than have the numbering change beneath
-it.
+it. It copies each survivor as a byte range rather than parsing it into a
+message and writing it back: parsing held the whole folder in memory at once,
+and a re-serialised message is not guaranteed to be the one that went in.
+
+Two things reach it. The retention sweep inside a sync calls it per folder,
+and [`pony folder compact`](cli.md#pony-folder-compact) is the route for an
+account with no server side, which never runs one.
+
+### The mbox table of contents
+
+An mbox has no index of its own, so the offsets of its messages have to be
+found by reading it: one pass for the `From ` boundaries and a scattered one
+over every message's header block for its deleted mark. On a three-gigabyte
+folder that is around ten seconds, and it is a pure function of the file's
+bytes — so it is cached in a sidecar, `<folder>.mbox.toc`, beside the mbox it
+describes.
+
+The sidecar is accepted only while `(st_size, st_mtime_ns)` still match the
+file it was built from. Every write goes through a flush that appends or
+rewrites, so both move; a sidecar that does not match is ignored and rebuilt.
+That makes every failure here a slow read rather than a wrong one, and it is
+why nothing checks whether the sidecar can be written: a read-only mirror
+rescans, and so does one whose cache is missing, stale or corrupt.
 
 ### Trash retention
 

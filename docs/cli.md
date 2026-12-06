@@ -615,9 +615,20 @@ file cannot be read. Where one `Message-ID` covers several distinct messages,
 each set of identical copies is collapsed on its own.
 
 In each confirmed group the copy with the most informative flag set is kept
-(answered beats flagged, flagged beats plain) and the rest are marked
-`TRASHED`. The next `pony sync` expunges those from the server; locally they
-remain recoverable until `trash_retention_days` expires.
+(answered beats flagged, flagged beats plain) and the rest are deleted. What
+that means depends on the account:
+
+- **With an IMAP side** the row is marked `TRASHED`. The next `pony sync`
+  expunges it from the server; locally it stays recoverable until
+  `trash_retention_days` expires.
+- **With none** there is no sync to carry the deletion out, so the index row
+  and the mirror copy both go at once. On an mbox mirror the copy becomes a
+  tombstone and [`pony folder compact`](#pony-folder-compact) reclaims the
+  space it held.
+
+Copies are named by UID where there is one. A local account's rows never carry
+one — nothing assigns it — so there they are named by storage key, which for an
+mbox is the message's position in the file.
 
 Without `--apply` the command is a dry-run and prints the plan. With
 `--apply` it prints the plan and then requires the exact number of messages
@@ -632,6 +643,37 @@ Type 12 to confirm, anything else to abort:
 
 Anything else aborts without writing. The command also refuses to act when
 stdin is not a terminal, so it cannot delete mail from a script or a pipe.
+
+---
+
+## `pony folder compact`
+
+Reclaim the space deleted messages still hold in an mbox mirror.
+
+```
+pony folder compact <account> [folder]
+```
+
+With no folder named, every folder of the account is compacted. A Maildir
+mirror has nothing to reclaim — a deletion there removes the file — and the
+command says so and exits.
+
+An mbox storage key is the message's ordinal position in the file, so deleting
+marks the message rather than removing it: a removal would shift every key
+after it, silently, on the next open. The space is reclaimed here instead. The
+mirror reports where each surviving message moved and the index is remapped in
+the same transaction, so the numbering never changes beneath a row.
+
+```
+Archives.2025: 17499 message(s) kept, 17499 row(s) remapped, 412.7 MB reclaimed.
+
+Compacted 1 folder(s), 412.7 MB reclaimed.
+```
+
+Folders with nothing to reclaim are not listed. Until this command the only
+thing that ever reclaimed an mbox was the retention sweep inside
+[`pony sync`](#pony-sync), which an account with no server side never runs —
+so such a mirror only ever grew.
 
 ---
 

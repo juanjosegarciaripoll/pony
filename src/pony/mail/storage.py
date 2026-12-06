@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import concurrent.futures
 import contextlib
 import itertools
@@ -9,10 +10,11 @@ import mailbox
 import mmap
 import os
 import re
+import struct
 import sys
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
@@ -26,6 +28,11 @@ from .protocols import MirrorRepository
 # throughput knob: four writer threads are never short of work at this
 # depth, and a folder of any size costs the same resident memory.
 _MAX_PENDING_WRITES = 32
+
+# How much of a message to move per read when rewriting an mbox.  The
+# stdlib's own rewrite uses 4096 bytes, which is a syscall pair per page
+# and measures 534 MB/s on a file the disk itself reads at 1250 MB/s.
+_COPY_CHUNK = 1 << 20
 
 # ---------------------------------------------------------------------------
 # Maildir backend
@@ -679,37 +686,40 @@ class MboxMirrorRepository(_SingleAccountMirror, MirrorRepository):
         """
         self._require_folder(folder)
         folder_name = folder.folder_name
-        mbox = self._open_mbox(folder_name=folder_name)
-        deleted = self._deleted_keys.get(folder_name, set())
-        if not deleted:
-            return {}
-
-        survivors = [key for key in sorted(mbox._toc) if key not in deleted]  # type: ignore[attr-defined]
-        kept = [
-            mailbox.mboxMessage(_mbox_get_message(mbox, key, str(key)))
-            for key in survivors
-        ]
+        with self._locked(folder_name) as mbox:
+            deleted = set(self._deleted_keys.get(folder_name, set()))
+            if not deleted:
+                return {}
+            # Pending marks have to reach the file before it is read.
+            # Deletion defers its flush, so without this the rewrite
+            # copies from a file that still holds the messages the
+            # tombstones name, and the offsets it copies by are the ones
+            # from before the marks were applied.
+            mbox.flush()
+            # Taken after the flush and before the handle goes: this is
+            # the picture the rewrite reads, and the rewrite replaces the
+            # file underneath the handle that holds it.
+            toc: dict[int, tuple[int, int]] = dict(mbox._toc or {})  # type: ignore[attr-defined]
+        survivors = [key for key in sorted(toc) if key not in deleted]
 
         path = self._folder_file(folder_name)
         self._close_handle(folder_name)
-        rebuilt = mailbox.mbox(str(path), create=True)
-        try:
-            rebuilt.lock()
-            rebuilt.clear()
-            for message in kept:
-                rebuilt.add(message)
-            rebuilt.flush()
-            # The new key is the message's position in the rewritten
-            # file, which is its index among the survivors — not what
-            # ``add`` returns.  ``add`` continues the counter of the
-            # handle it was called on, and those numbers do not survive
-            # the next open, which is exactly the trap this whole design
-            # exists to avoid.
-            remap = {str(old): str(new) for new, old in enumerate(survivors)}
-        finally:
-            rebuilt.unlock()
-            rebuilt.close()
-        return remap
+        new_toc = _rewrite_without(path, toc=toc, survivors=survivors)
+        with contextlib.suppress(OSError):
+            stat = path.stat()
+            _write_toc_cache(
+                self._toc_cache_file_for(path),
+                toc=new_toc,
+                deleted=set(),
+                file_size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+            )
+        # The new key is the message's position in the rewritten file,
+        # which is its index among the survivors — not what ``add``
+        # returns.  ``add`` continues the counter of the handle it was
+        # called on, and those numbers do not survive the next open,
+        # which is exactly the trap this whole design exists to avoid.
+        return {str(old): str(new) for new, old in enumerate(survivors)}
 
     def _discard_handle(self, folder_name: str) -> None:
         """Drop a cached handle without writing anything back."""
@@ -752,6 +762,8 @@ class MboxMirrorRepository(_SingleAccountMirror, MirrorRepository):
         for folder_name in list(self._open_handles):
             with self._locked(folder_name) as mbox:
                 mbox.flush()
+                # The one moment the handle's table and the file agree.
+                self._save_toc_cache(folder_name, mbox)
             self._close_handle(folder_name)
 
     def move_message_to_folder(
@@ -785,7 +797,13 @@ class MboxMirrorRepository(_SingleAccountMirror, MirrorRepository):
             marked.add_flag("D")
             src[key] = marked  # type: ignore[index]  # typeshed: str; runtime: int
             self._deleted_keys.setdefault(folder.folder_name, set()).add(key)
-            src.flush()
+        # The source flush is deferred, exactly as `delete_message`
+        # defers its own and for the same reason: setting an item makes
+        # the next flush rewrite the whole file, so flushing here costs
+        # one full rewrite of the source *per message moved*.  On an
+        # archive folder of three gigabytes that is 5.6 s each, and
+        # deleting fifty marked messages took four and a half minutes.
+        # `mailbox_ops.flush_mirror` commits the batch instead.
         return new_key
 
     def create_folder(self, *, account_name: str, folder_name: str) -> None:
@@ -854,16 +872,73 @@ class MboxMirrorRepository(_SingleAccountMirror, MirrorRepository):
         if folder_name not in self._open_handles:
             path = self._folder_file(folder_name)
             mbox = mailbox.mbox(path, create=True)
-            # Pre-populate the TOC via mmap scan to avoid stdlib's lazy
-            # ``_generate_toc`` (readline + tell per line — see
-            # MBOX_REFACTOR_PLAN.md finding #6).
-            toc, next_key, file_length, deleted = _build_mbox_toc(path)
+            # Pre-populate the TOC rather than leaving stdlib's lazy
+            # ``_generate_toc`` to do it (readline + tell per line).
+            toc, next_key, file_length, deleted = self._load_toc(path)
             mbox._toc = toc  # type: ignore[attr-defined]
             mbox._next_key = next_key  # type: ignore[attr-defined]
             mbox._file_length = file_length  # type: ignore[attr-defined]
             self._open_handles[folder_name] = mbox
             self._deleted_keys[folder_name] = deleted
         return self._open_handles[folder_name]
+
+    def _load_toc(
+        self, path: Path
+    ) -> tuple[dict[int, tuple[int, int]], int, int, set[int]]:
+        """*path*'s table of contents, from its sidecar when that still fits.
+
+        Falls back to the scan for a sidecar that is missing, stale or
+        unreadable, and refreshes it from the result -- so a cold mirror
+        pays one rebuild per folder and then stops paying.
+        """
+        cache_file = self._toc_cache_file_for(path)
+        try:
+            stat = path.stat()
+        except OSError:
+            return _build_mbox_toc(path)
+        cached = _read_toc_cache(
+            cache_file, file_size=stat.st_size, mtime_ns=stat.st_mtime_ns
+        )
+        if cached is not None:
+            toc, deleted = cached
+            return toc, len(toc), stat.st_size, deleted
+        toc, next_key, file_length, deleted = _build_mbox_toc(path)
+        # Stamped from a stat taken *after* the scan: a file that changed
+        # while it was being read must not be described by this cache.
+        with contextlib.suppress(OSError):
+            fresh = path.stat()
+            _write_toc_cache(
+                cache_file,
+                toc=toc,
+                deleted=deleted,
+                file_size=fresh.st_size,
+                mtime_ns=fresh.st_mtime_ns,
+            )
+        return toc, next_key, file_length, deleted
+
+    def _save_toc_cache(self, folder_name: str, mbox: mailbox.mbox) -> None:
+        """Refresh *folder_name*'s sidecar from a table just made valid.
+
+        Called at a flush, where the handle's table and the file on disk
+        have just been brought back into agreement.  Anywhere else they
+        may disagree, and the stamp is what keeps that from mattering:
+        an unrefreshed sidecar describes the file as it was and is
+        rejected on the next open.
+        """
+        path = self._folder_file(folder_name)
+        with contextlib.suppress(OSError):
+            stat = path.stat()
+            _write_toc_cache(
+                self._toc_cache_file_for(path),
+                toc=mbox._toc or {},  # type: ignore[attr-defined]
+                deleted=self._deleted_keys.get(folder_name, set()),
+                file_size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+            )
+
+    @staticmethod
+    def _toc_cache_file_for(path: Path) -> Path:
+        return path.with_name(f"{path.name}{_TOC_CACHE_SUFFIX}")
 
     def _folder_file(self, folder_name: str) -> Path:
         encoded = encode_folder_name(folder_name)
@@ -994,6 +1069,184 @@ def _header_marks_deleted(block: bytes) -> bool:
             if b"D" in value:
                 return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Sidecar table of contents
+# ---------------------------------------------------------------------------
+
+
+# Building a table of contents reads the whole mbox twice: one pass for
+# the ``From `` boundaries and a second, scattered one over each
+# message's header block for its deleted mark.  On an archive folder of
+# three gigabytes that is 2.5 s plus 8.2 s, and it is paid on the first
+# access to the folder in every run -- for a table that is a pure
+# function of the file's bytes and so did not need recomputing at all.
+#
+# The sidecar holds it, beside the mbox and named after it, and is
+# accepted only when ``(st_size, st_mtime_ns)`` still match the file it
+# was built from.  Every write Pony makes to an mbox goes through a
+# flush that appends or rewrites, so both move; a sidecar that does not
+# match is ignored and rebuilt.  That is what makes every failure mode
+# here a slow read rather than a wrong one, and it is why nothing checks
+# whether the file can be written: a read-only mirror rescans, and a
+# directory that refuses the write keeps whatever is already there.
+#
+# It lives beside the mbox rather than under ``data_dir`` so that the
+# mirror stays a self-contained directory -- one that can be copied,
+# moved between profiles, or built into a read-only image with its
+# indexes already in it.
+
+_TOC_CACHE_MAGIC = b"PONYTOC1"
+_TOC_CACHE_SUFFIX = ".toc"
+#: magic, file size, file mtime_ns, message count, deleted count.
+_TOC_CACHE_HEADER = struct.Struct("<8sQQQQ")
+
+
+def _packed_u64(values: Sequence[int] | Iterator[int]) -> bytes:
+    """*values* as little-endian unsigned 64-bit words."""
+    packed = array.array("Q", values)
+    if sys.byteorder == "big":
+        packed.byteswap()
+    return packed.tobytes()
+
+
+def _unpacked_u64(blob: bytes, offset: int, count: int) -> array.array[int]:
+    """``count`` little-endian unsigned 64-bit words read at *offset*."""
+    packed = array.array("Q")
+    packed.frombytes(blob[offset : offset + 8 * count])
+    if sys.byteorder == "big":
+        packed.byteswap()
+    return packed
+
+
+def _write_toc_cache(
+    path: Path,
+    *,
+    toc: dict[int, tuple[int, int]],
+    deleted: set[int],
+    file_size: int,
+    mtime_ns: int,
+) -> None:
+    """Write *toc* to *path* for a file of exactly that size and mtime.
+
+    Best effort throughout: a mirror on a read-only mount, a full disk
+    or a directory the user cannot write to all leave the caller with a
+    working mailbox and no cache, which is the state it was in before.
+
+    Keys are the ordinals ``0..n-1`` with no gap -- what
+    :func:`_build_mbox_toc` produces and what a compaction renumbers to
+    -- so only the two offsets are stored per message, in key order.  A
+    table shaped any other way is not written, rather than written in a
+    form that would read back wrong.
+    """
+    keys = sorted(toc)
+    if keys != list(range(len(keys))):
+        return
+    blob = b"".join(
+        (
+            _TOC_CACHE_HEADER.pack(
+                _TOC_CACHE_MAGIC, file_size, mtime_ns, len(keys), len(deleted)
+            ),
+            _packed_u64(toc[key][0] for key in keys),
+            _packed_u64(toc[key][1] for key in keys),
+            _packed_u64(sorted(deleted)),
+        )
+    )
+    # Written aside and renamed, so a cache is never half a cache: a
+    # reader either sees the previous one or this one.
+    tmp = path.with_name(f"{path.name}.new")
+    try:
+        tmp.write_bytes(blob)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _read_toc_cache(
+    path: Path, *, file_size: int, mtime_ns: int
+) -> tuple[dict[int, tuple[int, int]], set[int]] | None:
+    """The cached table of contents for a file of this size and mtime.
+
+    ``None`` whenever anything at all is off -- absent, truncated,
+    written by another version, describing a different file, or holding
+    an offset past its end.  The caller's fallback is a rescan, so being
+    strict here costs one rebuild and buys the guarantee that a bad
+    cache cannot be read as a good one.
+    """
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return None
+    if len(blob) < _TOC_CACHE_HEADER.size:
+        return None
+    magic, size, mtime, count, deleted_count = _TOC_CACHE_HEADER.unpack_from(blob)
+    if magic != _TOC_CACHE_MAGIC:
+        return None
+    if size != file_size or mtime != mtime_ns:
+        return None
+    if len(blob) != _TOC_CACHE_HEADER.size + 8 * (2 * count + deleted_count):
+        return None
+    offset = _TOC_CACHE_HEADER.size
+    starts = _unpacked_u64(blob, offset, count)
+    offset += 8 * count
+    stops = _unpacked_u64(blob, offset, count)
+    offset += 8 * count
+    marks = _unpacked_u64(blob, offset, deleted_count)
+    if count and (stops[-1] > file_size or starts[0] != 0):
+        return None
+    return {key: (starts[key], stops[key]) for key in range(count)}, set(marks)
+
+
+def _rewrite_without(
+    path: Path,
+    *,
+    toc: dict[int, tuple[int, int]],
+    survivors: Sequence[int],
+) -> dict[int, tuple[int, int]]:
+    """Rewrite *path* holding only *survivors*, and report the new table.
+
+    The surviving messages are copied as byte ranges rather than parsed
+    into ``mailbox.mboxMessage`` objects and written back out.  Parsing
+    them held the whole folder in memory at once -- measured at 1.11
+    times the file's size, so a six-gigabyte archive folder asked for
+    seven gigabytes -- and re-serialising a message is also how a mail
+    store loses whatever the parser does not round-trip.  Copying bytes
+    cannot do either.
+
+    The framing matches ``mailbox.mbox``: a message's range runs from its
+    ``From `` line to just before the blank line that separates it from
+    the next, and the separator goes back in between messages.
+    """
+    new_toc: dict[int, tuple[int, int]] = {}
+    tmp = path.with_name(f"{path.name}.compacting")
+    try:
+        with path.open("rb") as src, tmp.open("wb") as dest:
+            for new_key, old_key in enumerate(survivors):
+                start, stop = toc[old_key]
+                if new_key:
+                    dest.write(_MBOX_LINESEP)
+                new_start = dest.tell()
+                src.seek(start)
+                remaining = stop - start
+                while remaining > 0:
+                    chunk = src.read(min(_COPY_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    dest.write(chunk)
+                    remaining -= len(chunk)
+                new_toc[new_key] = (new_start, dest.tell())
+            dest.flush()
+            os.fsync(dest.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, path.stat().st_mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return new_toc
 
 
 def _mbox_find_message_by_id(path: Path, message_id: str) -> bytes | None:

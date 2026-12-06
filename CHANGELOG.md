@@ -104,6 +104,16 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
 
 ### Added
 
+- **`pony folder compact` reclaims the space deleted messages hold in an
+  mbox mirror.** An mbox storage key is the message's ordinal position,
+  so deleting marks the message and leaves it in the file — a removal
+  would shift every key after it. Something has to come back for the
+  space, and the only thing that ever did was the retention sweep inside
+  a sync, which an account with no server side never runs. Such a mirror
+  therefore only ever grew, and a deduplication of it freed nothing at
+  all. The command takes an account and optionally one folder, reports
+  what each folder reclaimed, and remaps the index in the same
+  transaction so the numbering never changes beneath a row.
 - **`format=flowed` plain text is wrapped to your pane, not the sender's.**
   RFC 3676 lets a sender wrap its own paragraphs and mark each break it
   made with a trailing space; Pony ignored the parameter, so a paragraph
@@ -398,6 +408,48 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
 
 ### Fixed
 
+- **Opening an mbox folder no longer re-reads the whole file.** An mbox
+  has no index of its own, so the offsets of its messages were found by
+  reading it twice on the first access of every run: a pass for the
+  `From ` boundaries and a scattered one over every message's header
+  block for its deleted mark. On a three-gigabyte archive folder that is
+  2.5 s plus 8.2 s, paid again on every start, for a table that is a
+  pure function of the file's bytes. It is now cached in a sidecar
+  beside the mbox and accepted only while the file's size and mtime
+  still match it, so a cache that is missing, stale or corrupt costs one
+  rebuild rather than a wrong answer — and a read-only mirror simply
+  rescans.
+- **Deleting or moving several messages in an mbox folder no longer
+  rewrites the file once per message.** `mailbox.mbox` returns from a
+  flush after an `fsync` when messages were only appended and copies the
+  entire file when any was modified — and tombstoning the source is a
+  modification. The move committed inside itself, so deleting fifty
+  marked messages from a three-gigabyte folder rewrote it fifty times,
+  5.6 s each: four and a half minutes for an operation that is now one
+  rewrite. Deletion already deferred its flush for this reason; the move
+  now does too, and the batch commits once.
+- **Deduplicating a folder on an account with no IMAP side now finds the
+  duplicates.** The planner skipped every row without a UID, on the
+  grounds that such a row is a local-only draft the server has not seen.
+  No row on a local account ever has one — mbox `stamp_uid` is a no-op
+  because an mbox key is a position, and no sync visits the account to
+  assign one — so the check skipped not the drafts but the entire
+  folder, and the command reported no duplicates however many were
+  there.
+- **Permanently deleting a message on an account with no IMAP side now
+  deletes it.** It marked the row `TRASHED` and left the rest to the
+  next sync, for every account alike. On an account with no server there
+  is no sync to expunge it and the retention sweep that would reap the
+  row runs only inside one, so the message was hidden from every view
+  with its bytes in the mirror for ever. The row and the mirror copy now
+  both go, at once.
+- **Compacting an mbox folder no longer loads the folder into memory.**
+  Every surviving message was parsed into a `mailbox.mboxMessage` and
+  written back out, which held the whole folder at once — 1.11 times the
+  file's size, so a six-gigabyte folder asked for seven and was killed
+  before it finished. Survivors are copied as byte ranges now, which is
+  also the only way to guarantee that what comes out is what went in: a
+  non-ASCII envelope line does not survive a parse.
 - **A bounded all-day recurring event is no longer invisible.** RFC 5545
   requires a recurrence rule's `UNTIL` to carry DTSTART's value type, so
   an all-day series bounded by a date arrives as `UNTIL=20251113` — the

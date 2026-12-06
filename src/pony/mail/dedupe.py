@@ -10,8 +10,9 @@ whose mirror file cannot be read, is reported and left alone.
 
 Planning is separated from applying on purpose: the CLI prints the plan
 and reads a typed confirmation, the TUI puts it in a dialog, and only
-then does either write rows.  ``trashed_duplicate`` is the row
-projection they share.
+then does either write anything.  Both then hand the redundant copies to
+`mailbox_actions.delete_messages_permanently`, which is where what
+"permanently" means on each kind of account is decided.
 """
 
 from __future__ import annotations
@@ -75,12 +76,23 @@ def plan_duplicates(
     index: IndexRepository,
     mirror: MirrorRepository,
     folder: FolderRef,
+    require_uid: bool = True,
 ) -> DuplicatePlan:
     """Work out which copies in *folder* are redundant.
 
-    Only ACTIVE rows carrying a UID and a non-empty ``Message-ID`` are
-    considered: a row without a UID is a local-only draft the server has
-    never seen, and TRASHED / PENDING_MOVE rows are already in flux.
+    Only ACTIVE rows with a non-empty ``Message-ID`` are considered:
+    TRASHED and PENDING_MOVE rows are already in flux.
+
+    *require_uid* additionally skips rows the server has never seen,
+    which on an IMAP account means a local-only draft -- not something
+    to weigh against a synced copy.  **It has to be off for an account
+    with no IMAP side.**  Nothing gives a local account's rows a UID:
+    mbox ``stamp_uid`` is a documented no-op because an mbox key is a
+    position, and sync never visits the account to assign one.  So on a
+    local account the check does not skip drafts, it skips every row
+    there is, and the plan comes back empty however many duplicates the
+    folder holds.  Callers read it off the account:
+    ``require_uid=find_imap_account(config, name) is not None``.
     """
     candidates: dict[str, list[IndexedMessage]] = {}
     for message in index.list_folder_messages(folder=folder):
@@ -88,7 +100,7 @@ def plan_duplicates(
             continue
         if message.local_status != MessageStatus.ACTIVE:
             continue
-        if message.uid is None:
+        if require_uid and message.uid is None:
             continue
         candidates.setdefault(message.message_id, []).append(message)
 
@@ -148,21 +160,3 @@ def _content_digest(
     except Exception:  # noqa: BLE001
         return None
     return hashlib.sha256(raw).hexdigest()
-
-
-def trashed_duplicate(
-    message: IndexedMessage,
-    *,
-    now: datetime,
-) -> IndexedMessage:
-    """The row for a redundant copy, marked for deletion.
-
-    The row keeps its UID, which is what lets the sync planner emit
-    ``PushDeleteOp`` and expunge the copy server-side; retention reaps
-    the local row later.
-    """
-    return dataclasses.replace(
-        message,
-        local_status=MessageStatus.TRASHED,
-        trashed_at=now,
-    )

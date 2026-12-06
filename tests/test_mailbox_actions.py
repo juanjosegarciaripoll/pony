@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import unittest
 from datetime import UTC, datetime
+from email.message import EmailMessage
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -867,3 +868,183 @@ class CopyFlushesTheTargetMirrorTest(unittest.TestCase):
         written = mirrors["local"]
         assert isinstance(written, MboxMirrorRepository)
         self.assertEqual(written._open_handles, {})  # noqa: SLF001
+
+
+def _distinct_message(index: int) -> bytes:
+    """One of a series of messages no two of which are identical."""
+    message = EmailMessage()
+    message["From"] = "sender@example.com"
+    message["To"] = "user@example.com"
+    message["Subject"] = f"M{index}"
+    message["Message-ID"] = f"<m{index}@example.com>"
+    message["Date"] = "Fri, 10 Apr 2026 10:00:00 +0000"
+    message.set_content(f"body number {index}")
+    return message.as_bytes()
+
+
+class _LocalMboxFixture:
+    """A local, mbox-backed account with an INBOX and an Archive.
+
+    The combination the archive on this project's own box uses, and the
+    one every gap fixed here showed up on: no IMAP side, so no sync, and
+    an mbox mirror, so a deletion is a mark rather than a removal.
+    """
+
+    def __init__(self, label: str, *, count: int = 3) -> None:
+        from pony.mail.storage import MboxMirrorRepository
+
+        paths = make_tmp_paths(label)
+        self.mirror_dir = paths.data_dir / "mirrors" / "local"
+        self.mirror_dir.mkdir(parents=True, exist_ok=True)
+        account = dataclasses.replace(
+            _local_account(paths),
+            mirror=MirrorConfig(path=self.mirror_dir, format="mbox"),
+        )
+        self.config = make_test_config(accounts=(account,))
+        self.index = make_index(paths)
+        self.mirrors = make_mirrors(self.config)
+        self.inbox = FolderRef(account_name="local", folder_name="INBOX")
+        self.archive = FolderRef(account_name="local", folder_name="Archive")
+        self.mirrors["local"].create_folder(account_name="local", folder_name="Archive")
+        for index in range(count):
+            seed_message(
+                index=self.index,
+                mirror=self.mirrors["local"],
+                folder=self.inbox,
+                raw=_distinct_message(index),
+            )
+        self.mailboxes = Mailboxes(
+            config=self.config, index=self.index, mirrors=self.mirrors
+        )
+        self._repository = MboxMirrorRepository
+
+    def reread(self, folder: FolderRef) -> tuple[str, ...]:
+        """What a later process finds in *folder* on disk."""
+        fresh = self._repository(account_name="local", root_dir=self.mirror_dir)
+        return fresh.list_messages(folder=folder)
+
+
+class MoveCommitsTheMirrorOnceTest(unittest.TestCase):
+    """`move_messages` has to commit the mirror it mutated.
+
+    It never called `flush_mirror` at all: it relied on the mbox mirror
+    flushing inside each individual move, which is a whole rewrite of
+    the source file per message -- 5.6 s on a three-gigabyte archive
+    folder, so four and a half minutes for fifty.  The mirror defers
+    that now, which means this is the call that makes the batch real.
+    """
+
+    def test_moving_several_messages_lands_all_of_them_on_disk(self) -> None:
+        fixture = _LocalMboxFixture("move-commits", count=3)
+        rows = list(fixture.index.list_folder_messages(folder=fixture.inbox))
+        self.assertEqual(len(rows), 3)
+
+        outcome = mailbox_actions.move_messages(
+            fixture.mailboxes,
+            rows,
+            fixture.inbox,
+            fixture.archive,
+        )
+
+        self.assertEqual(outcome.changed, 3)
+        # Read back through a second repository, as another process
+        # would: the tombstones and the appends are both committed.
+        self.assertEqual(fixture.reread(fixture.inbox), ())
+        self.assertEqual(len(fixture.reread(fixture.archive)), 3)
+
+
+class PermanentDeleteOnALocalAccountTest(unittest.TestCase):
+    """An account with no IMAP side has no sync to carry a deletion out.
+
+    Marking the row TRASHED was the whole of
+    `delete_messages_permanently`, for every account.  On a local one
+    that hid the message from every view and left its bytes in the
+    mirror for ever: there is no sync to expunge them, and the retention
+    sweep that would reap the row runs only inside one.  Which is why a
+    deduplication of a local folder freed nothing at all.
+    """
+
+    def test_the_row_and_the_mirror_copy_both_go(self) -> None:
+        fixture = _LocalMboxFixture("permanent-delete-local", count=3)
+        rows = sorted(
+            fixture.index.list_folder_messages(folder=fixture.inbox),
+            key=lambda row: int(row.storage_key),
+        )
+        doomed, kept = rows[0], rows[1:]
+
+        outcome = mailbox_actions.delete_messages_permanently(
+            fixture.mailboxes,
+            [doomed],
+            now=datetime.now(tz=UTC),
+        )
+
+        self.assertEqual(outcome.changed, 1)
+        # Gone from the index, not hidden in it.
+        self.assertIsNone(
+            fixture.index.get_message(message_ref=doomed.message_ref),
+        )
+        self.assertEqual(
+            {
+                row.message_ref.id
+                for row in fixture.index.list_folder_messages(folder=fixture.inbox)
+            },
+            {row.message_ref.id for row in kept},
+        )
+        # And gone from the mirror, as a later process reads it.
+        self.assertEqual(
+            set(fixture.reread(fixture.inbox)),
+            {row.storage_key for row in kept},
+        )
+
+    def test_the_other_keys_do_not_move(self) -> None:
+        """A key is an ordinal, so a deletion must stay a mark.
+
+        `compact_folder` is the one thing allowed to renumber, and it
+        reports the mapping; a deletion that renumbered would shift
+        every key after it under rows written long ago.
+        """
+        fixture = _LocalMboxFixture("permanent-delete-ordinals", count=4)
+        rows = sorted(
+            fixture.index.list_folder_messages(folder=fixture.inbox),
+            key=lambda row: int(row.storage_key),
+        )
+
+        mailbox_actions.delete_messages_permanently(
+            fixture.mailboxes,
+            [rows[1]],
+            now=datetime.now(tz=UTC),
+        )
+
+        self.assertEqual(fixture.reread(fixture.inbox), ("0", "2", "3"))
+
+    def test_a_local_account_with_no_mirror_deletes_nothing(self) -> None:
+        """Dropping the row alone would orphan the bytes under it."""
+        fixture = _LocalMboxFixture("permanent-delete-no-mirror", count=1)
+        (row,) = fixture.index.list_folder_messages(folder=fixture.inbox)
+
+        outcome = mailbox_actions.delete_messages_permanently(
+            Mailboxes(config=fixture.config, index=fixture.index, mirrors={}),
+            [row],
+            now=datetime.now(tz=UTC),
+        )
+
+        self.assertEqual(outcome.changed, 0)
+        self.assertIsNotNone(fixture.index.get_message(message_ref=row.message_ref))
+        self.assertIn("No mirror for account", _texts(outcome)[0])
+
+    def test_an_imap_account_still_only_marks_the_row(self) -> None:
+        """Sync is what expunges there, and it needs the row to find."""
+        mailboxes, _config = _build("permanent-delete-imap")
+        (message,) = _rows(mailboxes, INBOX)
+
+        outcome = mailbox_actions.delete_messages_permanently(
+            mailboxes,
+            [message],
+            now=datetime.now(tz=UTC),
+        )
+
+        self.assertEqual(outcome.changed, 1)
+        stored = mailboxes.index.get_message(message_ref=message.message_ref)
+        assert stored is not None
+        self.assertEqual(stored.local_status, MessageStatus.TRASHED)
+        self.assertIsNotNone(stored.trashed_at)

@@ -1284,7 +1284,7 @@ class DedupFolderTestCase(unittest.TestCase):
                     "--apply",
                 )
 
-            self.assertIn("Trashed 2 message(s) in 2 group(s)", output)
+            self.assertIn("Deleted 2 message(s) in 2 group(s)", output)
             paths = AppPaths(config_file=config_path, data_dir=ISOLATED_DATA_DIR[-1])
             index = SqliteIndexRepository(database_path=paths.index_db_file)
             rows = index.list_folder_messages(
@@ -2522,6 +2522,241 @@ format = "maildir"
 trash_retention_days = 30
 """.strip()
     )
+
+
+def _local_mbox_config_toml() -> str:
+    """A config with one local, mbox-backed account and no server at all."""
+    return resolve_fixture(
+        """
+config_version = 3
+data_dir = '{DATA_DIR}'
+profile = "test"
+
+[[accounts]]
+account_type = "local"
+name = "archive"
+email_address = "user@example.com"
+
+[accounts.mirror]
+path = "mirrors/archive"
+format = "mbox"
+""".strip()
+    )
+
+
+@contextlib.contextmanager
+def _local_mbox_config() -> Iterator[Path]:
+    """Yield a config file for a local, mbox-backed account."""
+    TMP_ROOT.mkdir(exist_ok=True)
+    config_path = TMP_ROOT / "config-local-mbox.toml"
+    config_path.write_text(_local_mbox_config_toml(), encoding="utf-8")
+    try:
+        yield config_path
+    finally:
+        config_path.unlink(missing_ok=True)
+
+
+def _seed_local_mbox_duplicates(config_path: Path, *, copies: int = 3) -> None:
+    """Seed byte-identical copies in a local mbox folder, with no UIDs.
+
+    No row on a local account ever carries a UID: mbox ``stamp_uid`` is
+    a no-op because an mbox key is a position, and sync never visits the
+    account to assign one.  That is the state ``folder dedup`` used to
+    skip, and it skipped every row in the folder for it.
+    """
+    import dataclasses
+    from email.message import EmailMessage
+
+    from pony.config import load_config
+    from pony.mail.domain import FolderRef, MessageRef, MessageStatus
+    from pony.mail.index_store import SqliteIndexRepository
+    from pony.mail.message_projection import project_rfc822_message
+    from pony.mail.storage import MboxMirrorRepository
+
+    config = load_config(config_path)
+    account = next(iter(config.accounts))
+    paths = isolated_paths()
+    paths.ensure_runtime_dirs()
+
+    message = EmailMessage()
+    message["From"] = "sender@example.com"
+    message["To"] = account.email_address
+    message["Subject"] = "Archived twice"
+    message["Date"] = "Fri, 17 Apr 2026 12:00:00 +0000"
+    message["Message-ID"] = "<archived@test.example>"
+    message.set_content("the same body every time")
+    raw = message.as_bytes()
+
+    mirror = MboxMirrorRepository(
+        account_name=account.name,
+        root_dir=account.mirror.path,
+    )
+    folder_ref = FolderRef(account_name=account.name, folder_name="INBOX")
+    index = SqliteIndexRepository(database_path=paths.index_db_file)
+    index.initialize()
+    for _ in range(copies):
+        storage_key = mirror.store_message(folder=folder_ref, raw_message=raw)
+        projected = project_rfc822_message(
+            message_ref=MessageRef(
+                account_name=account.name,
+                folder_name="INBOX",
+                id=0,
+            ),
+            raw_message=raw,
+            storage_key=storage_key,
+        )
+        index.insert_message(
+            message=dataclasses.replace(
+                projected,
+                uid=None,
+                local_status=MessageStatus.ACTIVE,
+            )
+        )
+    mirror.flush_writes()
+
+
+def _local_inbox_keys() -> tuple[str, ...]:
+    """The storage keys an independent reader finds in the local INBOX."""
+    from pony.config import load_config
+    from pony.mail.domain import FolderRef
+    from pony.mail.storage import MboxMirrorRepository
+
+    config = load_config(TMP_ROOT / "config-local-mbox.toml")
+    account = next(iter(config.accounts))
+    mirror = MboxMirrorRepository(
+        account_name=account.name,
+        root_dir=account.mirror.path,
+    )
+    return mirror.list_messages(
+        folder=FolderRef(account_name=account.name, folder_name="INBOX")
+    )
+
+
+class DedupOnALocalAccountTestCase(unittest.TestCase):
+    """``pony folder dedup`` on an account with no IMAP side.
+
+    It reported "No duplicates found" however many the folder held: the
+    planner skipped every row without a UID, and no row on a local
+    account has one.  Applying it then marked rows TRASHED, which on an
+    account with no sync hid them for ever and freed nothing.
+    """
+
+    def test_the_duplicates_are_found_at_all(self) -> None:
+        with isolated_app_env(), _local_mbox_config() as config_path:
+            _seed_local_mbox_duplicates(config_path, copies=3)
+
+            output = run_cli(
+                "--config", str(config_path), "folder", "dedup", "archive", "INBOX"
+            )
+
+            self.assertIn("<archived@test.example>", output)
+            self.assertIn("Would trash 2 message(s)", output)
+            # Named by storage key, because there is no UID to name.
+            self.assertIn("key=", output)
+            self.assertNotIn("uid=", output)
+
+    def test_applying_removes_the_rows_and_the_copies(self) -> None:
+        from pony.mail.domain import FolderRef
+        from pony.mail.index_store import SqliteIndexRepository
+
+        with isolated_app_env(), _local_mbox_config() as config_path:
+            _seed_local_mbox_duplicates(config_path, copies=3)
+
+            with _dedup_confirmed("2"):
+                output = run_cli(
+                    "--config",
+                    str(config_path),
+                    "folder",
+                    "dedup",
+                    "archive",
+                    "INBOX",
+                    "--apply",
+                )
+
+            self.assertIn("Deleted 2 message(s)", output)
+            self.assertIn("no server side", output)
+            self.assertIn("pony folder compact", output)
+
+            index = SqliteIndexRepository(database_path=isolated_paths().index_db_file)
+            rows = index.list_folder_messages(
+                folder=FolderRef(account_name="archive", folder_name="INBOX")
+            )
+            # Gone from the index, not hidden in it.
+            self.assertEqual(len(rows), 1)
+            # And the surviving key still names the surviving message.
+            self.assertEqual(_local_inbox_keys(), (rows[0].storage_key,))
+
+
+class CompactFolderTestCase(unittest.TestCase):
+    """``pony folder compact``.
+
+    Deleting from an mbox marks the message so that the ordinals after
+    it do not move, which leaves the space to be reclaimed later.  The
+    only thing that ever reclaimed it was the retention sweep inside an
+    IMAP sync, and an account with no server side never runs one -- so
+    its mirror only ever grew.
+    """
+
+    def test_it_reclaims_the_space_and_remaps_the_keys(self) -> None:
+        from pony.config import load_config
+        from pony.mail.domain import FolderRef
+        from pony.mail.index_store import SqliteIndexRepository
+
+        with isolated_app_env(), _local_mbox_config() as config_path:
+            _seed_local_mbox_duplicates(config_path, copies=3)
+            account = next(iter(load_config(config_path).accounts))
+            mbox_file = account.mirror.path / "INBOX.mbox"
+            with _dedup_confirmed("2"):
+                run_cli(
+                    "--config",
+                    str(config_path),
+                    "folder",
+                    "dedup",
+                    "archive",
+                    "INBOX",
+                    "--apply",
+                )
+            # Two of the three are tombstoned, so the file still holds
+            # all three.
+            before = mbox_file.stat().st_size
+            self.assertEqual(_local_inbox_keys(), ("0",))
+
+            output = run_cli(
+                "--config", str(config_path), "folder", "compact", "archive", "INBOX"
+            )
+
+            self.assertIn("1 message(s) kept", output)
+            self.assertIn("reclaimed", output)
+            self.assertLess(mbox_file.stat().st_size, before)
+
+            index = SqliteIndexRepository(database_path=isolated_paths().index_db_file)
+            (row,) = index.list_folder_messages(
+                folder=FolderRef(account_name="archive", folder_name="INBOX")
+            )
+            # The survivor is ordinal 0 of the rewritten file, and the
+            # row says so -- the whole reason compaction reports a remap.
+            self.assertEqual(row.storage_key, "0")
+            self.assertEqual(_local_inbox_keys(), ("0",))
+
+    def test_it_says_so_when_there_is_nothing_to_reclaim(self) -> None:
+        with isolated_app_env(), _local_mbox_config() as config_path:
+            _seed_local_mbox_duplicates(config_path, copies=2)
+
+            output = run_cli(
+                "--config", str(config_path), "folder", "compact", "archive"
+            )
+
+            self.assertIn("Nothing to reclaim", output)
+
+    def test_a_maildir_mirror_has_nothing_to_compact(self) -> None:
+        """A Maildir delete removes the file, so no space is ever held."""
+        with isolated_app_env(), temporary_config() as config_path:
+            output = run_cli(
+                "--config", str(config_path), "folder", "compact", "personal"
+            )
+
+            self.assertIn("maildir mirror", output)
+            self.assertIn("Nothing to reclaim", output)
 
 
 class ResetAccountBranchesTest(unittest.TestCase):

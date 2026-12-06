@@ -385,8 +385,9 @@ Opening a message marks it read; there is no separate key for that.
     ++shift+f8++ looks for messages held more than once in the current
     folder — a shared `Message-ID` *and* byte-identical copies, since resends
     and list copies repeat a `Message-ID` legitimately. The copy with the most
-    informative flag set is kept and the rest are marked trashed, which the
-    next sync expunges from the server.
+    informative flag set is kept and the rest are deleted — marked trashed for
+    the next sync to expunge on an account with a server, and removed outright
+    on one without, where no sync would ever come for them.
 
     The prompt names the number of messages and that number has to be typed
     back; anything else cancels. [`pony folder dedup`](cli.md#pony-folder-dedup)

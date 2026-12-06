@@ -259,30 +259,96 @@ def delete_messages_permanently(
     *,
     now: datetime,
 ) -> Outcome:
-    """Mark every message in *messages* for permanent deletion.
+    """Permanently delete every message in *messages*.
 
-    The destructive one: the next sync expunges these from the server
-    and drops both the index row and the mirror file.  The project's
-    non-destructive principle allows exactly two callers -- something
-    that has explicitly asked the user (deleting from inside the trash
-    folder, a deduplication whose count was typed back), and retention
-    expiry.  Anything else wanting to get rid of a message wants
-    :func:`trash_messages`.
+    The destructive one.  The project's non-destructive principle allows
+    exactly two callers -- something that has explicitly asked the user
+    (deleting from inside the trash folder, a deduplication whose count
+    was typed back), and retention expiry.  Anything else wanting to get
+    rid of a message wants :func:`trash_messages`.
+
+    "Permanent" is reached differently on the two kinds of account:
+
+    - **With an IMAP side** -- the row is marked TRASHED and the next
+      sync expunges it from the server, then drops the row and the
+      mirror copy.  The deletion is a request and sync carries it out.
+
+    - **With none** -- nothing will come along to carry it out, so this
+      does it here: the mirror copy goes and so does the row.  Marking
+      the row TRASHED on such an account, which is what this did for
+      every account, hid the message from every view and left its bytes
+      in the mirror for ever -- no sync to expunge it, and the retention
+      sweep that would reap the row runs only for IMAP accounts.  On an
+      mbox mirror the copy becomes a tombstone and `compact_folder`
+      reclaims the space it held.
     """
+    log = NoticeLog()
     changed = 0
+    flushed: list[MirrorRepository] = []
     with mailboxes.index.connection():
         for msg in messages:
-            updated = dataclasses.replace(
-                msg,
-                local_status=MessageStatus.TRASHED,
-                # Retention and the sync planner both key off this.
-                # Without it a trashed row with no server UID is purged
-                # outright instead of being recoverable.
-                trashed_at=msg.trashed_at or now,
-            )
-            mailboxes.index.upsert_message(message=updated)
+            account_name = msg.message_ref.account_name
+            if find_imap_account(mailboxes.config, account_name) is not None:
+                mailboxes.index.upsert_message(
+                    message=dataclasses.replace(
+                        msg,
+                        local_status=MessageStatus.TRASHED,
+                        # Retention and the sync planner both key off
+                        # this.  Without it a trashed row with no server
+                        # UID is purged outright instead of being
+                        # recoverable.
+                        trashed_at=msg.trashed_at or now,
+                    ),
+                )
+                changed += 1
+                continue
+            mirror = mailboxes.mirror(account_name)
+            if mirror is None:
+                # Deleting the row alone would orphan the bytes under it
+                # with nothing left that names them, so nothing is done.
+                log.failure(f"No mirror for account {account_name!r} — not deleted.")
+                continue
+            if not any(seen is mirror for seen in flushed):
+                flushed.append(mirror)
+            _erase_local_message(mailboxes, msg=msg, mirror=mirror, log=log)
             changed += 1
-    return Outcome(changed=changed)
+    # Deletion defers its mbox flush so that N deletions cost one
+    # rewrite of the file rather than N.  This is where that lands.
+    for mirror in flushed:
+        flush_mirror(mirror)
+    return log.outcome(changed)
+
+
+def _erase_local_message(
+    mailboxes: Mailboxes,
+    *,
+    msg: IndexedMessage,
+    mirror: MirrorRepository,
+    log: NoticeLog,
+) -> None:
+    """Drop *msg*'s mirror copy and its index row.
+
+    The row goes even when the mirror refuses, because the index is what
+    decides what the user can see: a row kept back because the file
+    under it would not go is a message that cannot be deleted at all.
+    What the mirror kept is reported instead, in the words
+    :func:`_retire_source` uses for the same situation.
+    """
+    folder = FolderRef(
+        account_name=msg.message_ref.account_name,
+        folder_name=msg.message_ref.folder_name,
+    )
+    try:
+        mirror.delete_message(folder=folder, storage_key=msg.storage_key)
+    except KeyError:
+        # Already absent from the mirror; the row still goes.
+        pass
+    except Exception:  # noqa: BLE001 — any backend may refuse
+        log.warn(
+            f"{msg.subject or '(no subject)'!r} is deleted, but the copy in"
+            f" {folder.folder_name} is still on disk. `pony doctor` lists it.",
+        )
+    mailboxes.index.delete_message(message_ref=msg.message_ref)
 
 
 # ----------------------------------------------------------------------
@@ -408,6 +474,15 @@ def move_messages(
                 )
             if ok:
                 moved += 1
+    # One commit for the whole batch, which is the rule `flush_mirror`
+    # states.  It is load-bearing here: an mbox move tombstones the
+    # source, a tombstone makes the next flush rewrite the entire file,
+    # and the mirror therefore defers that flush.  Committing per
+    # message rewrote a three-gigabyte folder once per message moved --
+    # 5.6 s each, so four and a half minutes to delete fifty.
+    flush_mirror(source_mirror)
+    if target_mirror is not source_mirror:
+        flush_mirror(target_mirror)
     if moved:
         log.info(f"{past_verb} to {_where(source, target)}{_count_suffix(moved)}.")
     return log.outcome(moved)
