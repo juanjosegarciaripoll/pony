@@ -112,7 +112,24 @@ class MirrorRepository(Protocol):
         ...
 
     def list_messages(self, *, folder: FolderRef) -> Sequence[str]:
-        """Return the storage_keys of every message in the folder."""
+        """Return the storage_keys of every message in the folder.
+
+        In :meth:`storage_order`, so a caller that reads the whole
+        folder reads it in one forward pass.
+        """
+        ...
+
+    def storage_order(self, keys: Iterable[str]) -> tuple[str, ...]:
+        """Return ``keys`` in the order they are laid out in storage.
+
+        A ``storage_key`` sorts by the backend's own rules, not as text:
+        an mbox key is a decimal position, so ascending position is
+        ascending byte offset, while ``sorted`` on the text puts ``"10"``
+        before ``"2"`` and walks the file at random.
+
+        :meth:`list_messages` already answers in this order; this is for
+        a caller that has done set arithmetic on the result and lost it.
+        """
         ...
 
     def get_message_bytes(

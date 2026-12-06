@@ -186,22 +186,27 @@ def rescan_local_account(
         if on_folder_scan is not None:
             on_folder_scan(folder.folder_name)
         disk_keys = set(mirror_repository.list_messages(folder=folder))
+        # Set arithmetic loses the order list_messages answered in, and
+        # every branch below reads the keys it produces.  Put it back:
+        # sorting these as text walks an mbox at random (see
+        # MirrorRepository.storage_order).
+        in_order = mirror_repository.storage_order
         if reproject_existing:
             stored_messages = index_repository.list_folder_messages(folder=folder)
             by_key: dict[str, IndexedMessage] = {
                 m.storage_key: m for m in stored_messages if m.storage_key
             }
             indexed_keys = set(by_key)
-            new_keys = tuple(sorted(disk_keys - indexed_keys))
+            new_keys = in_order(disk_keys - indexed_keys)
             gone = tuple(
-                (k, by_key[k].message_ref) for k in sorted(indexed_keys - disk_keys)
+                (k, by_key[k].message_ref) for k in in_order(indexed_keys - disk_keys)
             )
-            existing = tuple(by_key[k] for k in sorted(disk_keys & indexed_keys))
+            existing = tuple(by_key[k] for k in in_order(disk_keys & indexed_keys))
         else:
             indexed = index_repository.list_folder_storage_keys(folder=folder)
-            new_keys = tuple(sorted(disk_keys - set(indexed)))
+            new_keys = in_order(disk_keys - set(indexed))
             gone = tuple(
-                (key, indexed[key]) for key in sorted(set(indexed) - disk_keys)
+                (key, indexed[key]) for key in in_order(set(indexed) - disk_keys)
             )
             existing = ()
         plans.append(

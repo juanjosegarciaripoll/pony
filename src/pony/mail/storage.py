@@ -14,7 +14,7 @@ import struct
 import sys
 import time
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
@@ -275,7 +275,13 @@ class MaildirMirrorRepository(_SingleAccountMirror, MirrorRepository):
     def list_messages(self, *, folder: FolderRef) -> tuple[str, ...]:
         self._require_folder(folder)
         maildir = self._open_maildir(folder_name=folder.folder_name)
-        return tuple(sorted(str(key) for key in maildir.keys()))  # noqa: SIM118
+        return self.storage_order(str(key) for key in maildir.keys())  # noqa: SIM118
+
+    def storage_order(self, keys: Iterable[str]) -> tuple[str, ...]:
+        # A Maildir key is a filename, and one file's name says nothing
+        # about where the next one sits, so there is no layout order to
+        # recover.  Text order at least makes the caller deterministic.
+        return tuple(sorted(keys))
 
     def get_message_bytes(
         self,
@@ -471,6 +477,21 @@ class MaildirMirrorRepository(_SingleAccountMirror, MirrorRepository):
 # ---------------------------------------------------------------------------
 
 
+def _mbox_key_rank(storage_key: str) -> tuple[int, int, str]:
+    """Sort key putting mbox positions in file order.
+
+    A key that is not a decimal position names no position, so it sorts
+    after every key that does, by text.  Changing an account's
+    ``mirror.format`` leaves the other backend's keys in the index, and
+    those rows reach here on their way to being pruned: ordering them is
+    not worth raising over.
+    """
+    try:
+        return (0, int(storage_key), "")
+    except ValueError:
+        return (1, 0, storage_key)
+
+
 def _mbox_has_pending_writes(open_handles: dict[str, mailbox.mbox]) -> bool:
     """Whether any handle holds a change its file does not have yet.
 
@@ -608,13 +629,17 @@ class MboxMirrorRepository(_SingleAccountMirror, MirrorRepository):
         if mbox._toc is None:  # type: ignore[attr-defined]
             mbox._generate_toc()  # type: ignore[attr-defined]
         deleted = self._deleted_keys.get(folder.folder_name, set())
-        return tuple(
-            sorted(
-                str(k)
-                for k in mbox._toc  # type: ignore[attr-defined]
-                if k not in deleted
-            )
+        return self.storage_order(
+            str(k)
+            for k in mbox._toc  # type: ignore[attr-defined]
+            if k not in deleted
         )
+
+    def storage_order(self, keys: Iterable[str]) -> tuple[str, ...]:
+        # An mbox key is a position in the file, so ascending position is
+        # ascending byte offset and a caller reading a whole folder makes
+        # one forward pass instead of seeking per message.
+        return tuple(sorted(keys, key=_mbox_key_rank))
 
     def get_message_bytes(
         self,

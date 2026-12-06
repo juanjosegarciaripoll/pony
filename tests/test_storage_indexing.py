@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime
 from email.message import EmailMessage
+from pathlib import Path
 from uuid import uuid4
 
 from conftest import TMP_ROOT
@@ -18,7 +19,7 @@ from pony.mail.domain import (
     SearchQuery,
 )
 from pony.mail.index_store import SqliteIndexRepository
-from pony.mail.storage import MaildirMirrorRepository
+from pony.mail.storage import MaildirMirrorRepository, MboxMirrorRepository
 from pony.mail.storage_indexing import (
     RescanResult,
     ingest_account_from_mirror,
@@ -331,6 +332,71 @@ class ProjectedFieldsTestCase(unittest.TestCase):
                 # Nothing the index owns is taken from the projection.
                 self.assertEqual(merged.uid, stored.uid)
                 self.assertEqual(merged.local_flags, stored.local_flags)
+
+
+class _RecordingMbox(MboxMirrorRepository):
+    """An mbox mirror that remembers which order its messages were read in."""
+
+    def __init__(self, *, account_name: str, root_dir: Path) -> None:
+        super().__init__(account_name=account_name, root_dir=root_dir)
+        self.reads: list[str] = []
+
+    def get_message_bytes(
+        self,
+        *,
+        folder: FolderRef,
+        storage_key: str,
+        message_id: str = "",
+    ) -> bytes:
+        self.reads.append(storage_key)
+        return super().get_message_bytes(
+            folder=folder,
+            storage_key=storage_key,
+            message_id=message_id,
+        )
+
+
+class ReprojectReadsInFileOrderTestCase(unittest.TestCase):
+    """A reproject reads an mbox forward, not at random.
+
+    An mbox ``storage_key`` is a position, so ascending key is ascending
+    byte offset and reading a whole folder is one forward pass.  Sorting
+    the keys as text instead interleaves them -- ``"10"`` lands between
+    ``"1"`` and ``"2"`` -- and every message becomes a seek into a file
+    that can be several gigabytes.
+    """
+
+    def test_reproject_reads_ascending_positions(self) -> None:
+        root = TMP_ROOT / "storage-indexing-order" / uuid4().hex
+        (root / "mirror").mkdir(parents=True, exist_ok=True)
+        (root / "data").mkdir(parents=True, exist_ok=True)
+        mirror = _RecordingMbox(account_name="local", root_dir=root / "mirror")
+        index = SqliteIndexRepository(database_path=root / "data" / "index.sqlite3")
+        index.initialize()
+        folder = FolderRef(account_name="local", folder_name="INBOX")
+
+        # Twelve is the smallest count that tells the two orders apart:
+        # text order puts "10" and "11" ahead of "2".
+        for _ in range(12):
+            _ = mirror.store_message(folder=folder, raw_message=sample_message_bytes())
+        mirror.flush_writes()
+        _ = ingest_account_from_mirror(
+            mirror_repository=mirror,
+            index_repository=index,
+            account_name="local",
+        )
+
+        mirror.reads.clear()
+        result = rescan_local_account(
+            mirror_repository=mirror,
+            index_repository=index,
+            account_name="local",
+            reproject_existing=True,
+            force_reproject=True,
+        )
+
+        self.assertEqual(result.reprojected_scanned, 12)
+        self.assertEqual(mirror.reads, [str(n) for n in range(12)])
 
 
 def sample_message_bytes() -> bytes:

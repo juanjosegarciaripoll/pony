@@ -408,6 +408,16 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
 
 ### Fixed
 
+- **An mbox folder is read in position order, not text order.** A
+  `storage_key` there is a decimal position, so ascending key is
+  ascending byte offset — but `list_messages` and the rescan planner
+  sorted the keys as text, which puts `"10"` between `"1"` and `"2"`
+  and walks a folder as a permutation of itself instead of one forward
+  pass. Measured at about 4 % on an SSD, and worth more wherever a seek
+  costs something; a listing that answers `"10"` before `"2"` was wrong
+  either way. Each backend now orders its own keys
+  (`MirrorRepository.storage_order`), because a Maildir key is a
+  filename with no position to sort by.
 - **"Flushing mail storage — do not interrupt…" is printed only when
   there is something to lose.** It went to stderr for any open mbox
   handle at all, so merely reading a folder and quitting announced it

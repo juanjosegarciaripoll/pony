@@ -104,6 +104,27 @@ class MirrorRepositoryConformanceMixin(unittest.TestCase):
             repository.get_message_bytes(folder=folder, storage_key=alpha),
         )
 
+    def test_a_listing_comes_back_in_storage_order(self) -> None:
+        """Every backend lists keys in the order they are cheapest to read.
+
+        Twelve messages is the smallest count that tells storage order
+        from text order, which puts ``"10"`` and ``"11"`` ahead of
+        ``"2"``.  ``storage_order`` must agree with the listing, and must
+        put a shuffled copy of it back.
+        """
+        repository = self.make_repository()
+        folder = FolderRef(account_name=self.account_name, folder_name="INBOX")
+        for n in range(12):
+            _ = repository.store_message(
+                folder=folder, raw_message=sample_message_bytes(f"msg-{n}")
+            )
+        repository.flush_writes()
+
+        listed = tuple(repository.list_messages(folder=folder))
+        self.assertEqual(len(listed), 12)
+        self.assertEqual(repository.storage_order(listed), listed)
+        self.assertEqual(repository.storage_order(reversed(listed)), listed)
+
     def test_store_list_read_delete_cycle(self) -> None:
         repository = self.make_repository()
         folder = FolderRef(account_name=self.account_name, folder_name="INBOX")
@@ -575,6 +596,24 @@ class MboxMiscTestCase(unittest.TestCase):
             repo.list_messages(
                 folder=FolderRef(account_name="other", folder_name="INBOX")
             )
+
+    def test_storage_order_is_position_order_not_text_order(self) -> None:
+        repo = self._repo()
+        keys = tuple(str(n) for n in range(12))
+        self.assertEqual(repo.storage_order(reversed(keys)), keys)
+        self.assertEqual(repo.storage_order(("2", "10", "1")), ("1", "2", "10"))
+
+    def test_storage_order_tolerates_a_key_that_is_not_a_position(self) -> None:
+        """Changing an account's ``mirror.format`` leaves foreign keys behind.
+
+        Those rows reach the ordering on their way to being pruned, so
+        they sort after every real position instead of raising.
+        """
+        repo = self._repo()
+        self.assertEqual(
+            repo.storage_order(("2", "1763052000.M1P2.host", "10")),
+            ("2", "10", "1763052000.M1P2.host"),
+        )
 
     def test_folder_mtime_of_absent_folder_is_zero(self) -> None:
         repo = self._repo()
