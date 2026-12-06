@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import mailbox
 import unittest
 from contextlib import AbstractContextManager
@@ -19,6 +20,7 @@ from pony.mail.storage import (
     MaildirMirrorRepository,
     MboxMirrorRepository,
     _build_mbox_toc,
+    _close_mbox_handles,
     uid_of,
 )
 
@@ -1663,3 +1665,62 @@ class MboxCompactionFidelityTest(unittest.TestCase):
         self.assertEqual(after_deleted, set())
         # The non-ASCII envelope line is the one a parse would have eaten.
         self.assertIn(b"\xc3\xa1lvaro@example.com", after)
+
+
+class MboxShutdownNoticeTest(unittest.TestCase):
+    """The shutdown notice belongs to a shutdown with something to lose.
+
+    It printed for any open handle at all, so reading a folder and
+    quitting announced "do not interrupt" over a flush that had nothing
+    to write.  A warning that cries wolf on every read is one a reader
+    learns to ignore, including in the one case it exists for.
+    """
+
+    folder = FolderRef(account_name="personal", folder_name="INBOX")
+
+    def _seeded(self) -> Path:
+        root = TMP_ROOT / "mbox-shutdown-notice" / uuid4().hex
+        root.mkdir(parents=True, exist_ok=True)
+        writer = MboxMirrorRepository(account_name="personal", root_dir=root)
+        writer.store_message(
+            folder=self.folder,
+            raw_message=_rfc5322_message_bytes("M0", "<m0@x>"),
+        )
+        writer.flush_writes()
+        return root
+
+    def test_reading_a_folder_and_quitting_says_nothing(self) -> None:
+        root = self._seeded()
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(len(reader.list_messages(folder=self.folder)), 1)
+
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            _close_mbox_handles(reader._open_handles)  # noqa: SLF001
+
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_an_uncommitted_change_is_still_announced(self) -> None:
+        """A deferred tombstone is exactly what the notice is there for."""
+        root = self._seeded()
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        mirror.delete_message(folder=self.folder, storage_key="0")
+
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            _close_mbox_handles(mirror._open_handles)  # noqa: SLF001
+
+        self.assertIn("do not interrupt", stderr.getvalue())
+        # And it did the work it warned about.
+        reader = MboxMirrorRepository(account_name="personal", root_dir=root)
+        self.assertEqual(reader.list_messages(folder=self.folder), ())
+
+    def test_an_append_not_yet_synced_is_announced(self) -> None:
+        """``store_message`` flushes, so reach the state underneath it."""
+        root = self._seeded()
+        mirror = MboxMirrorRepository(account_name="personal", root_dir=root)
+        handle = mirror._open_mbox(folder_name="INBOX")  # noqa: SLF001
+        handle.add(mailbox.mboxMessage(_rfc5322_message_bytes("M1", "<m1@x>")))
+
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            _close_mbox_handles(mirror._open_handles)  # noqa: SLF001
+
+        self.assertIn("do not interrupt", stderr.getvalue())

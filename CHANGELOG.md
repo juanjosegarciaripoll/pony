@@ -408,6 +408,13 @@ A `read_only` list beside a narrow `exclude` — `exclude = ["Spam",
 
 ### Fixed
 
+- **"Flushing mail storage — do not interrupt…" is printed only when
+  there is something to lose.** It went to stderr for any open mbox
+  handle at all, so merely reading a folder and quitting announced it
+  over a flush that had nothing to write. A warning that cries wolf on
+  every read is one a reader learns to ignore, including in the one
+  case it exists for; it now appears only when a handle holds a change
+  the file does not have yet.
 - **Opening an mbox folder no longer re-reads the whole file.** An mbox
   has no index of its own, so the offsets of its messages were found by
   reading it twice on the first access of every run: a pass for the

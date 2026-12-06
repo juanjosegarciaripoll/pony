@@ -471,9 +471,27 @@ class MaildirMirrorRepository(_SingleAccountMirror, MirrorRepository):
 # ---------------------------------------------------------------------------
 
 
+def _mbox_has_pending_writes(open_handles: dict[str, mailbox.mbox]) -> bool:
+    """Whether any handle holds a change its file does not have yet.
+
+    ``_pending`` is set by modifying a message, which makes the next
+    flush rewrite the file; ``_pending_sync`` is set by appending one,
+    which makes it ``fsync``.  Either is work that would be lost.
+    Reading a folder sets neither, which is the whole point of asking.
+    """
+    return any(
+        mbox._pending or mbox._pending_sync  # type: ignore[attr-defined]  # noqa: SLF001
+        for mbox in open_handles.values()
+    )
+
+
 def _close_mbox_handles(open_handles: dict[str, mailbox.mbox]) -> None:
     """Flush cached handles without retaining their repository."""
-    if open_handles:
+    # Only when there is something to lose.  This ran for any open
+    # handle, so merely *reading* a folder and quitting printed "do not
+    # interrupt" over a flush that had nothing to write -- which teaches
+    # a reader to ignore the one case where it matters.
+    if _mbox_has_pending_writes(open_handles):
         print(
             "Flushing mail storage — do not interrupt…",
             file=sys.stderr,
