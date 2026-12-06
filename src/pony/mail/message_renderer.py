@@ -49,12 +49,21 @@ _SENTINEL_RE = re.compile(r"\x00[^\x00]*\x00")
 
 # Matches plain-text link patterns in order of specificity to avoid overlap.
 _PLAIN_LINK_RE = re.compile(
-    r"<(https?://[^>\s]+)>"  # <https://…>  angle-bracketed web URL
+    # <https://…>  angle-bracketed web URL, which may be broken across
+    # lines: RFC 3986 Appendix C has a reader drop the whitespace a
+    # wrapping sender put inside the brackets.
+    r"<(https?://[^\s<>]+(?:[ \t]*\r?\n[ \t]*[^\s<>]+)*)>"
     r"|<(mailto:[^>\s]+)>"  # <mailto:…>   angle-bracketed address
     r"|(https?://[^\s<>\"')\]]+)"  # bare web URL
     r"|(mailto:[^\s<>\"')\]]+)",  # bare mailto:
     re.IGNORECASE,
 )
+
+# A bare web URL that ends a line, and the run that opens the next one.
+# The second is a candidate continuation of the first; see
+# `_rejoin_wrapped_urls` for when it is taken as one.
+_LINE_END_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+(?=\r?\n)", re.IGNORECASE)
+_CONTINUATION_RE = re.compile(r"\r?\n([^\s<>\"')\]]+)")
 
 # Inline-format sentinel IDs used in styled_body.  One letter (B=bold, I=italic,
 # U=underline, S=strikethrough) + digit 1 (open) or 0 (close).
@@ -541,6 +550,11 @@ def _extract_body_and_attachments(
     # collecting HTML for inner messages (we already get their plain text).
     in_nested = 0
 
+    # The message's own HTML alternative, kept even when the plain part
+    # is the body: its links are what a URL the plain part's sender
+    # wrapped across lines is rejoined against.
+    alternative_html: list[str] = []
+
     for part in msg.walk():
         content_type = part.get_content_type()
 
@@ -617,9 +631,12 @@ def _extract_body_and_attachments(
                 # compete to be the body.  An *empty* plain part is a
                 # different matter, and `prefer_html` is how a reader
                 # says so.
+                charset = part.get_content_charset() or "utf-8"
+                html = payload.decode(charset, errors="replace")
                 if prefer_html or not body_parts:
-                    charset = part.get_content_charset() or "utf-8"
-                    html_parts.append(payload.decode(charset, errors="replace"))
+                    html_parts.append(html)
+                else:
+                    alternative_html.append(html)
 
     links: list[tuple[str, str]] = []
     if html_parts and (prefer_html or not body_parts):
@@ -636,7 +653,13 @@ def _extract_body_and_attachments(
         # as HTML entire, which is the same answer as handing it to the
         # stripper whole.
         styled_raw = strip_html_islands("\n".join(body_parts), _strip_html, links)
-        styled_body = _inject_plaintext_links(styled_raw, links)
+        known_urls = frozenset(
+            target
+            for html in alternative_html
+            for kind, target in _strip_html(html)[1]
+            if kind == "web"
+        )
+        styled_body = _inject_plaintext_links(styled_raw, links, known_urls)
         body = _sentinels_to_plain(styled_body, links)
     else:
         body = styled_body = "(no readable content)"
@@ -1192,7 +1215,45 @@ def _strip_html(html: str) -> tuple[str, list[tuple[str, str]]]:
     return stripper.result(), stripper.links()
 
 
-def _inject_plaintext_links(text: str, links: list[tuple[str, str]]) -> str:
+def _rejoin_wrapped_urls(text: str, known_urls: frozenset[str]) -> str:
+    """Rejoin bare URLs a sender hard-wrapped, where the message vouches for it.
+
+    A client that wraps its plain part at a fixed width cuts a long URL
+    wherever the column falls, leaving ``https://host/path/382`` on one
+    line and ``53`` on the next.  Nothing in the text says whether the
+    next line is the rest of the URL or a word of its own, so a URL is
+    only rejoined when the result is exactly a link of the message's own
+    HTML alternative -- *known_urls* -- which carries the URL whole.  A
+    URL cut over several lines is followed for as long as the joined
+    text is still the beginning of one of those links.
+    """
+    if not known_urls:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for m in _LINE_END_URL_RE.finditer(text):
+        if m.start() < cursor or m.group() in known_urls:
+            continue  # inside a URL already rejoined, or whole as it is
+        joined, scan = m.group(), m.end()
+        while (more := _CONTINUATION_RE.match(text, scan)) is not None:
+            candidate = joined + more.group(1)
+            if not any(known.startswith(candidate) for known in known_urls):
+                break
+            joined, scan = candidate, more.end()
+            if joined in known_urls:
+                out.append(text[cursor : m.start()])
+                out.append(joined)
+                cursor = scan
+                break
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _inject_plaintext_links(
+    text: str,
+    links: list[tuple[str, str]],
+    known_urls: frozenset[str] = frozenset(),
+) -> str:
     """Replace bare and angle-bracketed URLs in *text* with sentinels.
 
     Each detected URL is appended to *links* (mutated in-place) and replaced
@@ -1210,7 +1271,7 @@ def _inject_plaintext_links(text: str, links: list[tuple[str, str]]) -> str:
 
     def _replace(m: re.Match[str]) -> str:
         if m.group(1) is not None:  # <https://...>
-            kind, target = "web", m.group(1)
+            kind, target = "web", _WHITESPACE_RE.sub("", m.group(1))
         elif m.group(2) is not None:  # <mailto:...>
             kind, target = "mail", m.group(2)[7:].split("?")[0].strip()
         elif m.group(3) is not None:  # bare https://...
@@ -1224,8 +1285,10 @@ def _inject_plaintext_links(text: str, links: list[tuple[str, str]]) -> str:
     pieces: list[str] = []
     cursor = 0
     for sentinel in _SENTINEL_RE.finditer(text):
-        pieces.append(_PLAIN_LINK_RE.sub(_replace, text[cursor : sentinel.start()]))
+        run = _rejoin_wrapped_urls(text[cursor : sentinel.start()], known_urls)
+        pieces.append(_PLAIN_LINK_RE.sub(_replace, run))
         pieces.append(sentinel.group())
         cursor = sentinel.end()
-    pieces.append(_PLAIN_LINK_RE.sub(_replace, text[cursor:]))
+    run = _rejoin_wrapped_urls(text[cursor:], known_urls)
+    pieces.append(_PLAIN_LINK_RE.sub(_replace, run))
     return "".join(pieces)

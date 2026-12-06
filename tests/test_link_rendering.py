@@ -204,6 +204,59 @@ class PlainTextLinkInjectionTest(unittest.TestCase):
         self.assertIn("\x00LINK:1\x00", result)
 
 
+class WrappedUrlTest(unittest.TestCase):
+    """URLs a sender hard-wrapped across lines of its plain part."""
+
+    URL = "https://sede.example.es/tramites/convocatorias/convocatoria/38253"
+
+    def test_an_angle_bracketed_url_is_rejoined_on_its_own(self) -> None:
+        links: list[tuple[str, str]] = []
+        text = "See <https://example.com/estrategia-pa\nra-investigadores> now."
+        result = _inject_plaintext_links(text, links)
+        self.assertEqual(
+            links, [("web", "https://example.com/estrategia-para-investigadores")]
+        )
+        self.assertEqual(result, "See \x00LINK:0\x00 now.")
+
+    def test_a_bare_url_is_rejoined_when_the_html_part_has_it_whole(self) -> None:
+        links: list[tuple[str, str]] = []
+        text = f"Here:\n{self.URL[:-2]}\n{self.URL[-2:]}\n\nBye."
+        result = _inject_plaintext_links(text, links, frozenset({self.URL}))
+        self.assertEqual(links, [("web", self.URL)])
+        self.assertEqual(result, "Here:\n\x00LINK:0\x00\n\nBye.")
+
+    def test_a_url_cut_over_several_lines_is_followed(self) -> None:
+        links: list[tuple[str, str]] = []
+        text = f"{self.URL[:20]}\n{self.URL[20:40]}\r\n{self.URL[40:]}\nnext"
+        result = _inject_plaintext_links(text, links, frozenset({self.URL}))
+        self.assertEqual(links, [("web", self.URL)])
+        self.assertEqual(result, "\x00LINK:0\x00\nnext")
+
+    def test_a_bare_url_is_left_alone_without_the_html_part(self) -> None:
+        links: list[tuple[str, str]] = []
+        text = f"{self.URL[:-2]}\n{self.URL[-2:]}"
+        _inject_plaintext_links(text, links)
+        self.assertEqual(links, [("web", self.URL[:-2])])
+
+    def test_a_next_line_that_does_not_complete_a_known_link_stays(self) -> None:
+        links: list[tuple[str, str]] = []
+        text = "https://example.com/a\nb\nhttps://example.com/x\ny"
+        known = frozenset({"https://example.com/abc", "https://example.com/x"})
+        result = _inject_plaintext_links(text, links, known)
+        self.assertEqual(
+            links, [("web", "https://example.com/a"), ("web", "https://example.com/x")]
+        )
+        self.assertEqual(result, "\x00LINK:0\x00\nb\n\x00LINK:1\x00\ny")
+
+    def test_render_message_rejoins_against_its_own_html_part(self) -> None:
+        plain = f"Apply at\n{self.URL[:-2]}\n{self.URL[-2:]}\n"
+        html = f"<p>Apply at <a href='{self.URL}'>{self.URL}</a></p>"
+        r = render_message(_html_msg(html, plain))
+        self.assertEqual(r.links, (("web", self.URL),))
+        self.assertIn(self.URL, r.body)
+        self.assertNotIn(f"\n{self.URL[-2:]}\n", r.body)
+
+
 class RenderMessageLinksTest(unittest.TestCase):
     def test_plain_text_message_captures_links(self) -> None:
         body = "Go to https://docs.example.com for details."
