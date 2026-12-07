@@ -1003,7 +1003,7 @@ def run_docs() -> int:
         url = (bundled / "index.html").as_uri()
         print(f"Opening bundled docs: {url}")
     else:
-        url = "https://juanjosegarciaripoll.github.io/pony/"
+        url = "https://pony.garciaripoll.com/"
         print(f"Opening online docs: {url}")
     webbrowser.open(url)
     return 0

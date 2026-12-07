@@ -338,7 +338,7 @@ jobs:
               "uv sync\n"
               "```\n\n"
               "Pre-built binaries for Linux, macOS, and Windows are attached below.\n\n"
-              "**[Full documentation](https://juanjosegarciaripoll.github.io/pony/)** "
+              "**[Full documentation](https://pony.garciaripoll.com/)** "
               "| **[Changelog](https://github.com/juanjosegarciaripoll/pony/blob/${{ needs.prepare.outputs.tag }}/CHANGELOG.md)**"
           )
 
