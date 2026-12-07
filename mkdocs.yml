@@ -1,6 +1,6 @@
 site_name: Pony Express
 site_description: Terminal-first mail user agent in Python
-site_url: https://juanjosegarciaripoll.github.io/pony/
+site_url: https://pony.garciaripoll.com/
 repo_url: https://github.com/juanjosegarciaripoll/pony
 repo_name: juanjosegarciaripoll/pony
 
@@ -45,6 +45,7 @@ nav:
   - Architecture: architecture.md
   - MCP Server: mcp-server.md
   - Development: development.md
+  - Privacy Policy: privacy.md
 
 markdown_extensions:
   - tables

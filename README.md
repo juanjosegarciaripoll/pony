@@ -52,7 +52,7 @@ worse things. Use at your own risk.
 ## Documentation
 
 Full documentation is available at
-**[juanjosegarciaripoll.github.io/pony](https://juanjosegarciaripoll.github.io/pony/)**
+**[pony.garciaripoll.com](https://pony.garciaripoll.com/)**
 or in the [`docs/`](docs/index.md) directory:
 
 - [Getting started](docs/index.md)
@@ -124,6 +124,12 @@ uv run python -m pytest
 uv sync --group docs
 uv run mkdocs serve
 ```
+
+## Privacy policy
+
+Pony runs entirely on your computer and sends your data nowhere but the
+servers of your own accounts. The full policy is in the
+[documentation](https://pony.garciaripoll.com/privacy/).
 
 ## License
 

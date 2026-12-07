@@ -184,7 +184,7 @@ included:
 - `config-sample.toml` — annotated configuration template
 
 The `pony docs` command uses the bundled docs when running as a binary,
-falling back to the [online documentation](https://juanjosegarciaripoll.github.io/pony/)
+falling back to the [online documentation](https://pony.garciaripoll.com/)
 when running from source.
 
 ### Platform installer notes
